@@ -1,3 +1,4 @@
+import 'package:meta/meta.dart';
 import 'package:universal_io/io.dart' show Cookie;
 
 /// This class is a wrapper for `Cookie` class.
@@ -5,17 +6,32 @@ import 'package:universal_io/io.dart' show Cookie;
 /// for the sake of persistence, we use this class instead of it.
 class SerializableCookie {
   SerializableCookie(this.cookie) {
-    createTimeStamp = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toInt();
+    final now = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toInt();
+    createTimeStamp = now;
+    lastAccessTimeStamp = now;
   }
 
   final Cookie cookie;
   int createTimeStamp = 0;
 
+  @internal
+  int lastAccessTimeStamp = 0;
+
+  @internal
+  int accessOrder = 0;
+
   /// Create an instance from JSON string.
   factory SerializableCookie.fromJson(String value) {
-    final t = value.split(';_crt=');
-    return SerializableCookie(Cookie.fromSetCookieValue(t[0]))
-      ..createTimeStamp = int.parse(t[1]);
+    final splitIndex = value.lastIndexOf(';_crt=');
+    if (splitIndex <= 0) {
+      throw FormatException('Invalid serialized cookie format', value);
+    }
+    final cookieStr = value.substring(0, splitIndex);
+    final crtStr = value.substring(splitIndex + ';_crt='.length);
+    final createdAt = int.parse(crtStr);
+    return SerializableCookie(Cookie.fromSetCookieValue(cookieStr))
+      ..createTimeStamp = createdAt
+      ..lastAccessTimeStamp = createdAt;
   }
 
   /// Tells whether this cookie is expired.

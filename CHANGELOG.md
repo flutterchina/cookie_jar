@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 4.1.0
+
+- Harden `PersistCookieJar` deserialization so a single malformed or expired entry is skipped without wiping all cookies in `.domains` or host files, and use `lastIndexOf(';_crt=')` in `SerializableCookie.fromJson`.
+- Add FIFO async serialization locks to `PersistCookieJar` and `FileStorage`, plus atomic temp-file writes and key path-traversal guards in `FileStorage`.
+- Encode reserved/special `PersistCookieJar` host keys (such as `.domains`, `.index`, IPv6 addresses, and Windows reserved names) safely while retaining backwards-compatible reads for standard domains.
+- Filter `domainCookies` when persisting during `PersistCookieJar.delete(..., true)` and honor `ignoreExpires` consistently during load and persistence filtering.
+- Add configurable `maxCookiesPerDomain`, `maxCookiesTotal`, `maxCookieSize`, and `publicSuffixMatcher` options on `DefaultCookieJar` and `PersistCookieJar` with RFC 6265 LRU eviction.
+- Add security warnings to `example/encryption.dart` and `README.md` against using placeholder XOR obfuscation in production.
+
 ## 4.0.10
 
 - Validate `Set-Cookie` `Domain` against the request host per RFC 6265 to prevent cross-domain cookie injection.

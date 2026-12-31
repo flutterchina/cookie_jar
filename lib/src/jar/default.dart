@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:meta/meta.dart';
 import 'package:universal_io/io.dart' show Cookie;
 
 import '../cookie_jar.dart';
@@ -12,10 +15,60 @@ import '../serializable_cookie.dart';
 ///
 /// In order to save cookies into storages, use [PersistCookieJar] instead.
 class DefaultCookieJar implements CookieJar {
-  DefaultCookieJar({this.ignoreExpires = false});
+  DefaultCookieJar({
+    this.ignoreExpires = false,
+    this.maxCookiesPerDomain = 50,
+    this.maxCookiesTotal = 3000,
+    this.maxCookieSize = 4096,
+    this.publicSuffixMatcher,
+  }) {
+    if (maxCookiesPerDomain != null && maxCookiesPerDomain! < 1) {
+      throw ArgumentError.value(
+        maxCookiesPerDomain,
+        'maxCookiesPerDomain',
+        'Must be >= 1 or null',
+      );
+    }
+    if (maxCookiesTotal != null && maxCookiesTotal! < 1) {
+      throw ArgumentError.value(
+        maxCookiesTotal,
+        'maxCookiesTotal',
+        'Must be >= 1 or null',
+      );
+    }
+    if (maxCookieSize != null && maxCookieSize! < 1) {
+      throw ArgumentError.value(
+        maxCookieSize,
+        'maxCookieSize',
+        'Must be >= 1 or null',
+      );
+    }
+  }
 
   @override
   final bool ignoreExpires;
+
+  /// Maximum cookies retained per domain or host (`null` disables the limit).
+  final int? maxCookiesPerDomain;
+
+  /// Maximum cookies retained across the entire jar (`null` disables the limit).
+  final int? maxCookiesTotal;
+
+  /// Maximum total UTF-8 byte length of cookie name, value, path, and domain
+  /// (`null` disables the limit).
+  final int? maxCookieSize;
+
+  /// Optional predicate for matching multi-label public suffixes (for example
+  /// using an external Public Suffix List package).
+  ///
+  /// Single-label top-level domains are always rejected automatically.
+  final bool Function(String domain)? publicSuffixMatcher;
+
+  int _accessSeq = 0;
+  int _domainRevision = 0;
+
+  @internal
+  int get domainRevision => _domainRevision;
 
   /// An array to save cookies.
   ///
@@ -147,7 +200,12 @@ class DefaultCookieJar implements CookieJar {
       return a.order.compareTo(b.order);
     });
 
-    return matched.map((e) => e.cookie.cookie).toList();
+    final nowSec = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toInt();
+    return matched.map((e) {
+      e.cookie.lastAccessTimeStamp = nowSec;
+      e.cookie.accessOrder = ++_accessSeq;
+      return e.cookie.cookie;
+    }).toList();
   }
 
   @override
@@ -158,6 +216,13 @@ class DefaultCookieJar implements CookieJar {
     }
     final secureRequest = isSecureScheme(uri.scheme);
 
+    if (!ignoreExpires) {
+      _purgeExpired();
+    }
+
+    var totalCookies = countTotalCookies();
+    var needsGlobalEviction = false;
+
     for (final cookie in cookies) {
       if (cookie.secure && !secureRequest) {
         continue;
@@ -167,10 +232,6 @@ class DefaultCookieJar implements CookieJar {
         isDomainCookie: false,
         requireSecureTransport: secureRequest,
       )) {
-        // Still check __Host- specifically after resolving domain below? No:
-        // __Host- forbids Domain attribute upfront, and __Secure- only checks
-        // Secure + https/wss. Pass isDomainCookie=false here, and check
-        // rawDomain inside hasValidCookiePrefixAttributes.
         continue;
       }
 
@@ -186,7 +247,7 @@ class DefaultCookieJar implements CookieJar {
         if (normalized == null) {
           continue;
         }
-        if (isTopLevelDomain(normalized)) {
+        if (isPublicSuffix(normalized)) {
           if (normalized == requestHost) {
             index = 1;
             domain = requestHost;
@@ -216,34 +277,110 @@ class DefaultCookieJar implements CookieJar {
         path = index == 0 ? '/' : _curDir(uri.path);
       }
 
-      final mapDomain =
-          _cookies[index][domain]?.cast<String, Map<String, dynamic>>() ??
-              <String, Map<String, dynamic>>{};
-      final map = mapDomain[path] ?? <String, dynamic>{};
+      if (maxCookieSize != null) {
+        final byteSize = utf8.encode(cookie.name).length +
+            utf8.encode(cookie.value).length +
+            utf8.encode(path).length +
+            (rawDomain != null ? utf8.encode(rawDomain).length : 0);
+        if (byteSize > maxCookieSize!) {
+          continue;
+        }
+      }
+
+      final mapDomain = _cookies[index][domain] ??
+          <String, Map<String, SerializableCookie>>{};
+      final map = mapDomain[path] ?? <String, SerializableCookie>{};
       final existing = map[cookie.name];
-      if ((existing is SerializableCookie &&
-              existing.cookie.secure &&
-              !secureRequest) ||
+      if ((existing != null && existing.cookie.secure && !secureRequest) ||
           (!secureRequest &&
               _hasOverlappingSecureCookie(domain, path, cookie.name))) {
         continue;
       }
-      final serializable = SerializableCookie(cookie);
+
+      final serializable = SerializableCookie(cookie)
+        ..accessOrder = ++_accessSeq;
+
       if (_isExpired(serializable)) {
-        map.remove(cookie.name);
+        final removed = map.remove(cookie.name);
+        if (removed != null) {
+          totalCookies--;
+          _markMutated(index, domain);
+        }
       } else {
+        final isNewEntry = existing == null;
+        if (isNewEntry) {
+          final perDomainLimit = maxCookiesPerDomain;
+          if (perDomainLimit != null &&
+              _countCookiesInDomainMap(mapDomain) >= perDomainLimit &&
+              !secureRequest &&
+              !_hasNonSecureCandidateInDomain(mapDomain)) {
+            continue;
+          }
+          final totalLimit = maxCookiesTotal;
+          if (totalLimit != null &&
+              totalCookies >= totalLimit &&
+              !secureRequest &&
+              !_hasNonSecureCandidateGlobal()) {
+            continue;
+          }
+        }
         map[cookie.name] = serializable;
+        _markMutated(index, domain);
+        if (isNewEntry) {
+          totalCookies++;
+        }
       }
+
       if (map.isEmpty) {
         mapDomain.remove(path);
       } else {
-        mapDomain[path] = map.cast<String, SerializableCookie>();
+        mapDomain[path] = map;
       }
       if (mapDomain.isEmpty) {
         _cookies[index].remove(domain);
       } else {
-        _cookies[index][domain] =
-            mapDomain.cast<String, Map<String, SerializableCookie>>();
+        _cookies[index][domain] = mapDomain;
+      }
+
+      final perDomainLimit = maxCookiesPerDomain;
+      if (perDomainLimit != null &&
+          mapDomain.isNotEmpty &&
+          _countCookiesInDomainMap(mapDomain) > perDomainLimit) {
+        while (_countCookiesInDomainMap(mapDomain) > perDomainLimit) {
+          if (!_evictOldestInDomain(
+            index,
+            domain,
+            allowEvictSecure: secureRequest,
+          )) {
+            break;
+          }
+          totalCookies--;
+        }
+      }
+
+      final totalLimit = maxCookiesTotal;
+      if (totalLimit != null && totalCookies > totalLimit) {
+        needsGlobalEviction = true;
+        // Bound temporary memory growth during very large single batches.
+        if (totalCookies >= totalLimit + 256) {
+          while (totalCookies > totalLimit) {
+            if (!_evictOldestGlobal(allowEvictSecure: secureRequest)) {
+              break;
+            }
+            totalCookies--;
+          }
+          needsGlobalEviction = false;
+        }
+      }
+    }
+
+    final totalLimit = maxCookiesTotal;
+    if (needsGlobalEviction && totalLimit != null) {
+      while (totalCookies > totalLimit) {
+        if (!_evictOldestGlobal(allowEvictSecure: secureRequest)) {
+          break;
+        }
+        totalCookies--;
       }
     }
   }
@@ -258,17 +395,285 @@ class DefaultCookieJar implements CookieJar {
     hostCookies.remove(host);
     hostCookies.removeWhere((key, _) => key.toLowerCase() == host);
     if (withDomainSharedCookie) {
+      final prevLen = domainCookies.length;
       domainCookies.removeWhere(
         (domain, _) => _isDomainMatch(host, domain),
       );
+      if (domainCookies.length != prevLen) {
+        _domainRevision++;
+      }
     }
   }
 
   /// Delete all cookies stored in the memory.
   @override
   Future<void> deleteAll() async {
+    if (domainCookies.isNotEmpty) {
+      _domainRevision++;
+    }
     domainCookies.clear();
     hostCookies.clear();
+  }
+
+  @protected
+  bool isPublicSuffix(String domain) {
+    if (isTopLevelDomain(domain)) {
+      return true;
+    }
+    return publicSuffixMatcher?.call(domain) ?? false;
+  }
+
+  @protected
+  bool isCookieExpired(SerializableCookie cookie) => _isExpired(cookie);
+
+  @protected
+  void onHostEvicted(String host) {}
+
+  @protected
+  int countTotalCookies() {
+    var total = 0;
+    for (final bucket in _cookies) {
+      for (final domainMap in bucket.values) {
+        total += _countCookiesInDomainMap(domainMap);
+      }
+    }
+    return total;
+  }
+
+  @protected
+  void enforceGlobalLimit() {
+    final totalLimit = maxCookiesTotal;
+    if (totalLimit == null) {
+      return;
+    }
+    var total = countTotalCookies();
+    while (total > totalLimit) {
+      if (!_evictOldestGlobal(allowEvictSecure: true)) {
+        break;
+      }
+      total--;
+    }
+  }
+
+  void _markMutated(int index, String domain) {
+    if (index == 0) {
+      _domainRevision++;
+    } else {
+      onHostEvicted(domain);
+    }
+  }
+
+  void _purgeExpired() {
+    for (var index = 0; index < _cookies.length; index++) {
+      final bucket = _cookies[index];
+      final emptyDomains = <String>[];
+      bucket.forEach((domain, paths) {
+        final emptyPaths = <String>[];
+        paths.forEach((path, cookies) {
+          final expiredKeys = <String>[];
+          cookies.forEach((name, sc) {
+            if (_isExpired(sc)) {
+              expiredKeys.add(name);
+            }
+          });
+          if (expiredKeys.isNotEmpty) {
+            for (final name in expiredKeys) {
+              cookies.remove(name);
+            }
+            _markMutated(index, domain);
+          }
+          if (cookies.isEmpty) {
+            emptyPaths.add(path);
+          }
+        });
+        for (final path in emptyPaths) {
+          paths.remove(path);
+        }
+        if (paths.isEmpty) {
+          emptyDomains.add(domain);
+        }
+      });
+      for (final domain in emptyDomains) {
+        bucket.remove(domain);
+      }
+    }
+  }
+
+  int _countCookiesInDomainMap(
+    Map<String, Map<String, SerializableCookie>> domainMap,
+  ) {
+    var count = 0;
+    for (final cookies in domainMap.values) {
+      count += cookies.length;
+    }
+    return count;
+  }
+
+  bool _hasNonSecureCandidateInDomain(
+    Map<String, Map<String, SerializableCookie>> domainMap,
+  ) {
+    for (final cookies in domainMap.values) {
+      for (final sc in cookies.values) {
+        if (!sc.cookie.secure) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool _hasNonSecureCandidateGlobal() {
+    for (final bucket in _cookies) {
+      for (final domainMap in bucket.values) {
+        if (_hasNonSecureCandidateInDomain(domainMap)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool _evictOldestInDomain(
+    int index,
+    String domain, {
+    required bool allowEvictSecure,
+  }) {
+    final domainMap = _cookies[index][domain];
+    if (domainMap == null) {
+      return false;
+    }
+    String? nonSecurePath;
+    String? nonSecureName;
+    SerializableCookie? nonSecureCookie;
+
+    String? securePath;
+    String? secureName;
+    SerializableCookie? secureCookie;
+
+    domainMap.forEach((path, cookies) {
+      cookies.forEach((name, sc) {
+        if (!sc.cookie.secure) {
+          if (nonSecureCookie == null || _isOlderAccess(sc, nonSecureCookie!)) {
+            nonSecureCookie = sc;
+            nonSecurePath = path;
+            nonSecureName = name;
+          }
+        } else if (allowEvictSecure) {
+          if (secureCookie == null || _isOlderAccess(sc, secureCookie!)) {
+            secureCookie = sc;
+            securePath = path;
+            secureName = name;
+          }
+        }
+      });
+    });
+
+    if (nonSecurePath != null && nonSecureName != null) {
+      _removeEntry(index, domain, nonSecurePath!, nonSecureName!);
+      return true;
+    }
+    if (allowEvictSecure && securePath != null && secureName != null) {
+      _removeEntry(index, domain, securePath!, secureName!);
+      return true;
+    }
+    return false;
+  }
+
+  bool _evictOldestGlobal({required bool allowEvictSecure}) {
+    int? nonSecureIndex;
+    String? nonSecureDomain;
+    String? nonSecurePath;
+    String? nonSecureName;
+    SerializableCookie? nonSecureCookie;
+
+    int? secureIndex;
+    String? secureDomain;
+    String? securePath;
+    String? secureName;
+    SerializableCookie? secureCookie;
+
+    for (var index = 0; index < _cookies.length; index++) {
+      _cookies[index].forEach((domain, paths) {
+        paths.forEach((path, cookies) {
+          cookies.forEach((name, sc) {
+            if (!sc.cookie.secure) {
+              if (nonSecureCookie == null ||
+                  _isOlderAccess(sc, nonSecureCookie!)) {
+                nonSecureCookie = sc;
+                nonSecureIndex = index;
+                nonSecureDomain = domain;
+                nonSecurePath = path;
+                nonSecureName = name;
+              }
+            } else if (allowEvictSecure) {
+              if (secureCookie == null || _isOlderAccess(sc, secureCookie!)) {
+                secureCookie = sc;
+                secureIndex = index;
+                secureDomain = domain;
+                securePath = path;
+                secureName = name;
+              }
+            }
+          });
+        });
+      });
+    }
+
+    if (nonSecureIndex != null &&
+        nonSecureDomain != null &&
+        nonSecurePath != null &&
+        nonSecureName != null) {
+      _removeEntry(
+        nonSecureIndex!,
+        nonSecureDomain!,
+        nonSecurePath!,
+        nonSecureName!,
+      );
+      return true;
+    }
+    if (allowEvictSecure &&
+        secureIndex != null &&
+        secureDomain != null &&
+        securePath != null &&
+        secureName != null) {
+      _removeEntry(
+        secureIndex!,
+        secureDomain!,
+        securePath!,
+        secureName!,
+      );
+      return true;
+    }
+    return false;
+  }
+
+  bool _isOlderAccess(SerializableCookie a, SerializableCookie b) {
+    final tsCmp = a.lastAccessTimeStamp.compareTo(b.lastAccessTimeStamp);
+    if (tsCmp != 0) {
+      return tsCmp < 0;
+    }
+    return a.accessOrder < b.accessOrder;
+  }
+
+  void _removeEntry(int index, String domain, String path, String name) {
+    final domainMap = _cookies[index][domain];
+    if (domainMap == null) {
+      return;
+    }
+    final pathMap = domainMap[path];
+    if (pathMap == null) {
+      return;
+    }
+    final removed = pathMap.remove(name);
+    if (removed != null) {
+      _markMutated(index, domain);
+    }
+    if (pathMap.isEmpty) {
+      domainMap.remove(path);
+    }
+    if (domainMap.isEmpty) {
+      _cookies[index].remove(domain);
+    }
   }
 
   bool _hasOverlappingSecureCookie(

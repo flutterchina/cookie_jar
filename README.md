@@ -104,6 +104,10 @@ final cookieJar = PersistCookieJar(
 
 You can customize your own storage by extending `Storage`, see `FileStorage` for more details.
 
+> **Security Note**: `FileStorage` writes cookies as plaintext JSON on disk by default. For sensitive session tokens, use `readPreHandler` / `writePreHandler` with authenticated encryption (such as AES-GCM with keys kept in platform secure storage) or implement a custom `Storage` backed by encrypted storage. Avoid sharing a single `CookieJar` across untrusted third-party endpoints and sensitive authenticated origins when strict tenant isolation is required.
+>
+> Single-label TLDs are rejected automatically; if your application handles cookies from arbitrary untrusted origins and needs full multi-label Public Suffix List enforcement (e.g. `.co.uk`, `.github.io`), pass `publicSuffixMatcher` backed by a PSL resolver such as `package:public_suffix`.
+
 ## APIs
 
 **Future<void> saveFromResponse(Uri uri, List<Cookie> cookies);**
