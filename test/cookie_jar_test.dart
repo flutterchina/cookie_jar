@@ -106,6 +106,8 @@ void main() async {
       final results =
           await cj.loadForRequest(Uri.parse('https://tt.facebook.com/xxx'));
       expect(results.length, 1);
+      expect(results.first.name, 'name');
+      expect(await cj.loadForRequest(Uri.parse('https://qq.com/')), isEmpty);
     });
 
     // test('SharedPathCookie', () async {
@@ -184,6 +186,7 @@ void main() async {
 
     test('SharedCookiePersist', () async {
       final cj = PersistCookieJar(storage: FileStorage('./test/cookies'));
+      await cj.deleteAll();
       final cookies = <Cookie>[
         Cookie('name', 'wendux')..domain = '.facebook.com',
         Cookie('location', 'china')..domain = 'qq.com',
@@ -199,6 +202,7 @@ void main() async {
       results =
           await cj.loadForRequest(Uri.parse('https://tt.facebook.com/xxx'));
       expect(results.length, 1);
+      expect(await cj.loadForRequest(Uri.parse('https://qq.com/')), isEmpty);
     });
 
     test('PersistCookieIgnoreExpires', () async {
@@ -382,6 +386,450 @@ void main() async {
       // Verify session cookies are not present
       expect(results.any((c) => c.name == 'session_cookie'), false);
       expect(results.any((c) => c.name == 'another_session'), false);
+    });
+  });
+
+  group('Cross-domain and domain validation', () {
+    test('rejects arbitrary cross-domain Set-Cookie Domain attribute',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.com/login'),
+        [
+          Cookie('sid', 'attacker')..domain = 'victim.com',
+          Cookie('sid2', 'attacker2')..domain = '.victim.com',
+          Cookie('sid3', 'attacker3')..domain = 'sub.victim.com',
+          Cookie('sid4', 'attacker4')..domain = 'evil.com.cn',
+        ],
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.com/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://sub.victim.com/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://evil.com.cn/')),
+        isEmpty,
+      );
+      expect(await cj.loadForRequest(Uri.parse('https://evil.com/')), isEmpty);
+    });
+
+    test('PersistCookieJar rejects cross-domain cookies', () async {
+      final storage = FileStorage('./test/cookies/cross_domain_persist');
+      final cj = PersistCookieJar(storage: storage);
+      await cj.deleteAll();
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.com/'),
+        [Cookie('sid', 'attacker')..domain = 'victim.com'],
+      );
+
+      final reloaded = PersistCookieJar(storage: storage);
+      expect(
+        await reloaded.loadForRequest(Uri.parse('https://victim.com/')),
+        isEmpty,
+      );
+    });
+
+    test(
+        'PersistCookieJar discards legacy public-suffix and invalid domains on load',
+        () async {
+      final storage = FileStorage('./test/cookies/legacy_psl_cleanup');
+      await storage.init(true, false);
+      await storage.write(
+        '.domains',
+        json.encode({
+          'com': {
+            '/': {'bad': 'bad=1; Domain=.com; Path=/;_crt=1700000000'},
+          },
+          'co.uk': {
+            '/': {'bad2': 'bad2=1; Domain=.co.uk; Path=/;_crt=1700000000'},
+          },
+          '..evil.com': {
+            '/': {'bad3': 'bad3=1; Domain=..evil.com; Path=/;_crt=1700000000'},
+          },
+          '1.1': {
+            '/': {'bad4': 'bad4=1; Domain=1.1; Path=/;_crt=1700000000'},
+          },
+          'example.com': {
+            '/': {'ok': 'ok=1; Domain=.example.com; Path=/;_crt=4000000000'},
+          },
+        }),
+      );
+
+      final cj = PersistCookieJar(storage: storage);
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.com/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.co.uk/')),
+        isEmpty,
+      );
+      expect(await cj.loadForRequest(Uri.parse('https://evil.com/')), isEmpty);
+      expect(
+        await cj.loadForRequest(Uri.parse('http://192.168.1.1/')),
+        isEmpty,
+      );
+      final valid =
+          await cj.loadForRequest(Uri.parse('https://sub.example.com/'));
+      expect(valid.map((c) => c.name), ['ok']);
+    });
+
+    test('rejects public suffixes and TLDs across origins', () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('https://attacker.com/'),
+        [
+          Cookie('c1', '1')..domain = 'com',
+          Cookie('c2', '2')..domain = '.com',
+        ],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.co.uk/'),
+        [Cookie('c3', '3')..domain = 'co.uk'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.com.cn/'),
+        [Cookie('c4', '4')..domain = '.com.cn'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.github.io/'),
+        [Cookie('c5', '5')..domain = 'github.io'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://app.us-east-1.compute.amazonaws.com/'),
+        [Cookie('c6', '6')..domain = 'us-east-1.compute.amazonaws.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://school.district.k12.ca.us/'),
+        [Cookie('c7', '7')..domain = 'district.k12.ca.us'],
+      );
+
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.com/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.co.uk/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.com.cn/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.github.io/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://other.us-east-1.compute.amazonaws.com/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://other.district.k12.ca.us/'),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('downgrades exact-match public suffix or IP Domain to host-only',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('http://localhost/'),
+        [Cookie('local', '1')..domain = 'localhost'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://github.io/'),
+        [Cookie('gh', '2')..domain = 'github.io'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('http://127.0.0.1/'),
+        [Cookie('ip', '3')..domain = '127.0.0.1'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('http://sub.localhost/'),
+        [Cookie('bad_local', '4')..domain = 'localhost'],
+      );
+
+      expect(
+        await cj.loadForRequest(Uri.parse('http://localhost/')),
+        hasLength(1),
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('http://sub.localhost/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://github.io/')),
+        hasLength(1),
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://evil.github.io/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('http://127.0.0.1/')),
+        hasLength(1),
+      );
+    });
+
+    test('rejects IP suffix matching and IPv6 zone ID confusion', () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('http://192.168.1.1/'),
+        [Cookie('ip1', '1')..domain = '1.1'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('http://10.127.0.0.1/'),
+        [Cookie('ip2', '2')..domain = '127.0.0.1'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('http://[::1%25eth0]/'),
+        [Cookie('ip6', '3')..domain = 'eth0'],
+      );
+
+      expect(await cj.loadForRequest(Uri.parse('http://1.1/')), isEmpty);
+      expect(await cj.loadForRequest(Uri.parse('http://127.0.0.1/')), isEmpty);
+      expect(await cj.loadForRequest(Uri.parse('http://eth0/')), isEmpty);
+    });
+
+    test('normalizes case and rejects malformed Domain attributes', () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('https://app.Example.COM/'),
+        [
+          Cookie('valid', '1')..domain = '.Example.COM',
+          Cookie('host_empty', '2')..domain = '',
+          Cookie('dot', '3')..domain = '.',
+          Cookie('double_dot', '4')..domain = '..example.com',
+          Cookie('trailing_dot', '5')..domain = 'example.com.',
+          Cookie('with_port', '6')..domain = 'example.com:8080',
+          Cookie('with_slash', '7')..domain = 'example.com/path',
+        ],
+      );
+
+      final subResults =
+          await cj.loadForRequest(Uri.parse('https://SUB.EXAMPLE.COM/'));
+      expect(subResults.map((c) => c.name), ['valid']);
+
+      final appResults =
+          await cj.loadForRequest(Uri.parse('https://app.example.com/'));
+      expect(
+        appResults.map((c) => c.name),
+        unorderedEquals(['valid', 'host_empty']),
+      );
+
+      expect(
+        await cj.loadForRequest(Uri.parse('https://example.com./')),
+        isEmpty,
+      );
+    });
+  });
+
+  group('Secure cookies and transport enforcement', () {
+    test('are only sent over https and wss', () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(Uri.parse('https://secure.com/'), [
+        Cookie('secure', '1')..secure = true,
+        Cookie('plain', '2'),
+      ]);
+
+      List<Cookie> results =
+          await cj.loadForRequest(Uri.parse('https://secure.com/'));
+      expect(results.map((c) => c.name), unorderedEquals(['secure', 'plain']));
+
+      results = await cj.loadForRequest(Uri.parse('wss://secure.com/'));
+      expect(results.map((c) => c.name), unorderedEquals(['secure', 'plain']));
+
+      results = await cj.loadForRequest(Uri.parse('http://secure.com/'));
+      expect(results.map((c) => c.name), ['plain']);
+
+      results = await cj.loadForRequest(Uri.parse('ws://secure.com/'));
+      expect(results.map((c) => c.name), ['plain']);
+    });
+
+    test('are not sent over https once expired', () async {
+      final cj = CookieJar();
+      final uri = Uri.parse('https://secure-expired.com/');
+      await cj.saveFromResponse(uri, [
+        Cookie('secure', '1')
+          ..secure = true
+          ..maxAge = 1,
+      ]);
+      expect(await cj.loadForRequest(uri), hasLength(1));
+
+      await Future<void>.delayed(const Duration(seconds: 2));
+      expect(await cj.loadForRequest(uri), isEmpty);
+    });
+
+    test('are not loaded by PersistCookieJar once expired', () async {
+      final storage = FileStorage('./test/cookies/secure_expired_test');
+      final uri = Uri.parse('https://secure-persist.com/');
+      PersistCookieJar cj = PersistCookieJar(storage: storage);
+      await cj.delete(uri);
+      await cj.saveFromResponse(uri, [
+        Cookie('secure', '1')
+          ..secure = true
+          ..maxAge = 1,
+      ]);
+
+      await Future<void>.delayed(const Duration(seconds: 2));
+      cj = PersistCookieJar(storage: storage);
+      expect(await cj.loadForRequest(uri), isEmpty);
+    });
+
+    test('are only sent over https when ignoring expires', () async {
+      final cj = DefaultCookieJar(ignoreExpires: true);
+      final expires = DateTime.parse('1970-02-27 13:27:00');
+      await cj.saveFromResponse(Uri.parse('https://secure-ignore.com/'), [
+        Cookie('secure', '1')
+          ..secure = true
+          ..expires = expires,
+        Cookie('plain', '2')..expires = expires,
+      ]);
+
+      List<Cookie> results =
+          await cj.loadForRequest(Uri.parse('https://secure-ignore.com/'));
+      expect(results.map((c) => c.name), unorderedEquals(['secure', 'plain']));
+
+      results = await cj.loadForRequest(Uri.parse('http://secure-ignore.com/'));
+      expect(results.map((c) => c.name), ['plain']);
+    });
+
+    test('rejects Secure cookies from insecure origins and blocks overwrite',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(Uri.parse('http://example.com/'), [
+        Cookie('from_http', 'bad')..secure = true,
+      ]);
+      expect(
+        await cj.loadForRequest(Uri.parse('https://example.com/')),
+        isEmpty,
+      );
+
+      await cj.saveFromResponse(Uri.parse('https://example.com/'), [
+        Cookie('sid', 'good')
+          ..secure = true
+          ..domain = 'example.com'
+          ..path = '/',
+        Cookie('host_sid', 'good_host')
+          ..secure = true
+          ..path = '/',
+      ]);
+
+      // Insecure origin must not overwrite or expire Secure cookies.
+      await cj.saveFromResponse(Uri.parse('http://example.com/'), [
+        Cookie('sid', 'evil')
+          ..domain = 'example.com'
+          ..path = '/',
+        Cookie('host_sid', 'evil_host')
+          ..path = '/'
+          ..maxAge = 0,
+      ]);
+
+      final results =
+          await cj.loadForRequest(Uri.parse('https://example.com/'));
+      expect(
+        results.firstWhere((c) => c.name == 'sid').value,
+        'good',
+      );
+      expect(
+        results.firstWhere((c) => c.name == 'host_sid').value,
+        'good_host',
+      );
+
+      // Secure origin CAN update its own Secure cookie.
+      await cj.saveFromResponse(Uri.parse('https://example.com/'), [
+        Cookie('host_sid', 'rotated')
+          ..secure = true
+          ..path = '/',
+      ]);
+      final updated =
+          await cj.loadForRequest(Uri.parse('https://example.com/'));
+      expect(
+        updated.firstWhere((c) => c.name == 'host_sid').value,
+        'rotated',
+      );
+    });
+  });
+
+  group('Cookie prefixes', () {
+    test('enforces __Secure- and __Host- requirements case-insensitively',
+        () async {
+      final cj = CookieJar();
+      // Insecure transport or missing Secure flag must be rejected.
+      await cj.saveFromResponse(Uri.parse('http://example.com/'), [
+        Cookie('__Secure-s', '1')..secure = true,
+        Cookie('__Host-h', '2')
+          ..secure = true
+          ..path = '/',
+      ]);
+      await cj.saveFromResponse(Uri.parse('https://example.com/'), [
+        Cookie('__secure-no_flag', '1'),
+        Cookie('__HOST-with_domain', '2')
+          ..secure = true
+          ..domain = 'example.com'
+          ..path = '/',
+        Cookie('__Host-bad_path', '3')
+          ..secure = true
+          ..path = '/app',
+        Cookie('__Host-no_path', '4')..secure = true,
+        Cookie('__Secure-ok', '5')..secure = true,
+        Cookie('__Host-ok', '6')
+          ..secure = true
+          ..path = '/',
+      ]);
+
+      final results =
+          await cj.loadForRequest(Uri.parse('https://example.com/app'));
+      expect(
+        results.map((c) => c.name),
+        unorderedEquals(['__Secure-ok', '__Host-ok']),
+      );
+    });
+  });
+
+  group('Default path and ordering', () {
+    test('normalizes single-segment default path to / and sorts by path length',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('https://path.example.com/login'),
+        [Cookie('a', '1')],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://path.example.com/'),
+        [Cookie('a', '2')..path = '/'],
+      );
+
+      final rootCookies =
+          await cj.loadForRequest(Uri.parse('https://path.example.com/other'));
+      expect(rootCookies, hasLength(1));
+      expect(rootCookies.first.value, '2');
+
+      await cj.saveFromResponse(
+        Uri.parse('https://sub.path.example.com/'),
+        [
+          Cookie('d', 'root')
+            ..domain = 'path.example.com'
+            ..path = '/',
+          Cookie('d', 'deep')
+            ..domain = 'path.example.com'
+            ..path = '/a/b',
+        ],
+      );
+      final ordered = await cj
+          .loadForRequest(Uri.parse('https://sub.path.example.com/a/b/c'));
+      final dValues =
+          ordered.where((c) => c.name == 'd').map((c) => c.value).toList();
+      expect(dValues, ['deep', 'root']);
     });
   });
 

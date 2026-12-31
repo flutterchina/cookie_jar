@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:universal_io/io.dart' show Cookie;
 
+import '../domain_policy.dart';
 import '../file_storage.dart';
 import '../serializable_cookie.dart';
 import '../storage.dart';
@@ -80,9 +81,15 @@ class PersistCookieJar extends DefaultCookieJar {
             domainCookies,
           );
         });
-        domainCookies
-          ..clear()
-          ..addAll(cookies);
+        domainCookies.clear();
+        cookies.forEach((rawDomain, paths) {
+          final normalized = normalizeCookieDomain(rawDomain);
+          if (normalized != null &&
+              !isBuiltInPublicSuffix(normalized) &&
+              !isIpAddress(normalized)) {
+            domainCookies[normalized] = paths;
+          }
+        });
       } catch (e) {
         await storage.delete(_domainsKey);
       }

@@ -1,6 +1,7 @@
 import 'package:universal_io/io.dart' show Cookie;
 
 import '../cookie_jar.dart';
+import '../domain_policy.dart';
 import '../serializable_cookie.dart';
 
 /// [DefaultCookieJar] is a default cookie manager which implements the standard
@@ -76,28 +77,24 @@ class DefaultCookieJar implements CookieJar {
   ///     fakemozilla.org
   ///     mozilla.org.com
   bool _isDomainMatch(String urlDomain, String cookieDomain) {
-    if (urlDomain == cookieDomain) {
-      return true;
-    }
-    if (urlDomain.endsWith(cookieDomain)) {
-      final temp =
-          urlDomain.substring(0, urlDomain.length - cookieDomain.length);
-      return temp.endsWith('.');
-    }
-    return false;
+    return isDomainMatch(urlDomain, cookieDomain);
   }
 
   @override
   Future<List<Cookie>> loadForRequest(Uri uri) async {
-    final list = <Cookie>[];
+    final matched = <_MatchedCookie>[];
     final urlPath = uri.path;
-    // Load cookies without "domain" attribute, include port.
-    final hostname = uri.host;
-    for (final domain in hostCookies.keys) {
-      if (hostname == domain) {
-        final cookies =
-            hostCookies[domain]!.cast<String, Map<String, dynamic>>();
-        // Sort by best match （longer path first）
+    final hostname = uri.host.toLowerCase();
+    if (hostname.isEmpty) {
+      return <Cookie>[];
+    }
+    var order = 0;
+
+    // Load cookies without "domain" attribute.
+    for (final entry in hostCookies.entries) {
+      if (entry.key.toLowerCase() == hostname) {
+        final cookies = entry.value.cast<String, Map<String, dynamic>>();
+        // Sort by best match (longer path first).
         final keys = cookies.keys.toList()
           ..sort((a, b) => b.length.compareTo(a.length));
         for (final path in keys) {
@@ -106,25 +103,25 @@ class DefaultCookieJar implements CookieJar {
             for (final key in values.keys) {
               final SerializableCookie cookie = values[key];
               if (_check(uri.scheme, cookie)) {
-                // preserve cookies that with same name but in different paths when request (as Chrome);
-                // eg(in request header): Cookie: a=1;  a=2;  a=3
-                list.add(cookie.cookie);
+                // Preserve cookies with the same name in different paths when requesting (as Chrome).
+                matched.add(_MatchedCookie(path, true, order++, cookie));
               }
             }
           }
         }
       }
     }
-    // Load cookies with "domain" attribute, Ignore port.
+
+    // Load cookies with "domain" attribute.
     domainCookies.forEach(
       (domain, cookies) {
-        if (_isDomainMatch(uri.host, domain)) {
+        if (_isDomainMatch(hostname, domain)) {
           cookies.forEach(
             (path, values) {
               if (_isPathMatch(urlPath, path)) {
                 values.forEach((key, v) {
                   if (_check(uri.scheme, v)) {
-                    list.add(v.cookie);
+                    matched.add(_MatchedCookie(path, false, order++, v));
                   }
                 });
               }
@@ -133,39 +130,122 @@ class DefaultCookieJar implements CookieJar {
         }
       },
     );
-    return list;
+
+    matched.sort((a, b) {
+      final pathCmp = b.path.length.compareTo(a.path.length);
+      if (pathCmp != 0) {
+        return pathCmp;
+      }
+      final timeCmp =
+          a.cookie.createTimeStamp.compareTo(b.cookie.createTimeStamp);
+      if (timeCmp != 0) {
+        return timeCmp;
+      }
+      if (a.isHostOnly != b.isHostOnly) {
+        return a.isHostOnly ? -1 : 1;
+      }
+      return a.order.compareTo(b.order);
+    });
+
+    return matched.map((e) => e.cookie.cookie).toList();
   }
 
   @override
   Future<void> saveFromResponse(Uri uri, List<Cookie> cookies) async {
+    final requestHost = uri.host.toLowerCase();
+    if (requestHost.isEmpty) {
+      return;
+    }
+    final secureRequest = isSecureScheme(uri.scheme);
+
     for (final cookie in cookies) {
-      String? domain = cookie.domain;
-      String path;
-      final int index;
-      if (domain != null) {
-        index = 0;
-        // Save cookies with "domain" attribute.
-        if (domain.startsWith('.')) {
-          domain = domain.substring(1);
-        }
-        path = cookie.path ?? '/';
-      } else {
-        // Save cookies without "domain" attribute.
-        index = 1;
-        domain = uri.host;
-        path = cookie.path ?? _curDir(uri.path);
+      if (cookie.secure && !secureRequest) {
+        continue;
       }
+      final nameLower = cookie.name.toLowerCase();
+      if (nameLower.startsWith('__secure-')) {
+        if (!cookie.secure || !secureRequest) {
+          continue;
+        }
+      } else if (nameLower.startsWith('__host-')) {
+        final rawDomain = cookie.domain;
+        if (!cookie.secure ||
+            !secureRequest ||
+            (rawDomain != null && rawDomain.isNotEmpty) ||
+            cookie.path != '/') {
+          continue;
+        }
+      }
+
+      final rawDomain = cookie.domain;
+      final int index;
+      final String domain;
+      if (rawDomain == null || rawDomain.isEmpty) {
+        // Save cookies without "domain" attribute as host-only.
+        index = 1;
+        domain = requestHost;
+      } else {
+        final normalized = normalizeCookieDomain(rawDomain);
+        if (normalized == null) {
+          continue;
+        }
+        if (isBuiltInPublicSuffix(normalized)) {
+          if (normalized == requestHost) {
+            index = 1;
+            domain = requestHost;
+          } else {
+            continue;
+          }
+        } else if (isIpAddress(requestHost) || isIpAddress(normalized)) {
+          if (normalized == requestHost) {
+            index = 1;
+            domain = requestHost;
+          } else {
+            continue;
+          }
+        } else if (_isDomainMatch(requestHost, normalized)) {
+          index = 0;
+          domain = normalized;
+        } else {
+          continue;
+        }
+      }
+
+      final rawPath = cookie.path;
+      final String path;
+      if (rawPath != null && rawPath.isNotEmpty && rawPath.startsWith('/')) {
+        path = rawPath;
+      } else {
+        path = index == 0 ? '/' : _curDir(uri.path);
+      }
+
       final mapDomain =
           _cookies[index][domain]?.cast<String, Map<String, dynamic>>() ??
               <String, Map<String, dynamic>>{};
       final map = mapDomain[path] ?? <String, dynamic>{};
-      map[cookie.name] = SerializableCookie(cookie);
-      if (_isExpired(map[cookie.name])) {
-        map.remove(cookie.name);
+      final existing = map[cookie.name];
+      if (existing is SerializableCookie &&
+          existing.cookie.secure &&
+          !secureRequest) {
+        continue;
       }
-      mapDomain[path] = map.cast<String, SerializableCookie>();
-      _cookies[index][domain] =
-          mapDomain.cast<String, Map<String, SerializableCookie>>();
+      final serializable = SerializableCookie(cookie);
+      if (_isExpired(serializable)) {
+        map.remove(cookie.name);
+      } else {
+        map[cookie.name] = serializable;
+      }
+      if (map.isEmpty) {
+        mapDomain.remove(path);
+      } else {
+        mapDomain[path] = map.cast<String, SerializableCookie>();
+      }
+      if (mapDomain.isEmpty) {
+        _cookies[index].remove(domain);
+      } else {
+        _cookies[index][domain] =
+            mapDomain.cast<String, Map<String, SerializableCookie>>();
+      }
     }
   }
 
@@ -175,11 +255,12 @@ class DefaultCookieJar implements CookieJar {
   /// [withDomainSharedCookie] `true` will delete the domain-shared cookies.
   @override
   Future<void> delete(Uri uri, [bool withDomainSharedCookie = false]) async {
-    final host = uri.host;
+    final host = uri.host.toLowerCase();
     hostCookies.remove(host);
+    hostCookies.removeWhere((key, _) => key.toLowerCase() == host);
     if (withDomainSharedCookie) {
       domainCookies.removeWhere(
-        (domain, v) => _isDomainMatch(uri.host, domain),
+        (domain, _) => _isDomainMatch(host, domain),
       );
     }
   }
@@ -196,14 +277,29 @@ class DefaultCookieJar implements CookieJar {
   }
 
   bool _check(String scheme, SerializableCookie cookie) {
-    return cookie.cookie.secure && scheme == 'https' || !_isExpired(cookie);
+    if (_isExpired(cookie)) {
+      return false;
+    }
+    return !cookie.cookie.secure || isSecureScheme(scheme);
   }
 
   String _curDir(String path) {
-    if (path.isEmpty) {
+    if (path.isEmpty || !path.startsWith('/')) {
       return '/';
     }
-    final list = path.split('/')..removeLast();
-    return list.join('/');
+    final lastSlash = path.lastIndexOf('/');
+    if (lastSlash <= 0) {
+      return '/';
+    }
+    return path.substring(0, lastSlash);
   }
+}
+
+class _MatchedCookie {
+  _MatchedCookie(this.path, this.isHostOnly, this.order, this.cookie);
+
+  final String path;
+  final bool isHostOnly;
+  final int order;
+  final SerializableCookie cookie;
 }
