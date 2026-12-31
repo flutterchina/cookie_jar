@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:universal_io/io.dart' show Cookie;
 
+import '../domain_policy.dart';
 import '../file_storage.dart';
 import '../serializable_cookie.dart';
 import '../storage.dart';
@@ -9,17 +10,17 @@ import 'default.dart';
 
 /// [PersistCookieJar] is a cookie manager which implements
 /// the standard cookie policy declared in RFC.
-/// [PersistCookieJar]  persists the cookies in files, if the application exit,
+/// [PersistCookieJar] persists the cookies in files, if the application exit,
 /// the cookies always exist unless user explicitly called [delete].
 class PersistCookieJar extends DefaultCookieJar {
   /// [persistSession] is whether persisting the cookies that without
   /// "expires" or "max-age" attribute.
-  /// If tbe value is false, the session cookies will be discarded.
+  /// If the value is false, the session cookies will be discarded.
   /// Otherwise, the session cookies will be persisted.
   ///
   /// [ignoreExpires] will determine whether to save/load expired cookies.
   ///
-  /// [storage] is defaults to [FileStorage].
+  /// [storage] defaults to [FileStorage].
   PersistCookieJar({
     this.persistSession = true,
     bool ignoreExpires = false,
@@ -52,46 +53,75 @@ class PersistCookieJar extends DefaultCookieJar {
     if (str != null && str.isNotEmpty) {
       try {
         final Map<String, dynamic> jsonData = json.decode(str);
-        final Map<String, Map<String, Map<String, SerializableCookie>>>
-            cookies = jsonData.map((domain, cookies) {
-          final domainCookies = cookies
-              .cast<String, dynamic>()
-              .map<String, Map<String, SerializableCookie>>(
-            (path, map) {
-              final cookieForPath = map.cast<String, String>();
-              final realCookies =
-                  cookieForPath.map<String, SerializableCookie>((
-                String cookieName,
-                String cookie,
-              ) {
-                return MapEntry<String, SerializableCookie>(
-                  cookieName,
-                  SerializableCookie.fromJson(cookie),
-                );
-              });
-              return MapEntry<String, Map<String, SerializableCookie>>(
-                path,
-                realCookies,
-              );
-            },
+        var modifiedOnLoad = false;
+        domainCookies.clear();
+        jsonData.forEach((rawDomain, cookiesDynamic) {
+          final normalized = normalizeCookieDomain(rawDomain);
+          if (normalized == null ||
+              isTopLevelDomain(normalized) ||
+              isIpAddress(normalized) ||
+              cookiesDynamic is! Map) {
+            modifiedOnLoad = true;
+            return;
+          }
+          if (normalized != rawDomain) {
+            modifiedOnLoad = true;
+          }
+          final targetPaths = domainCookies.putIfAbsent(
+            normalized,
+            () => <String, Map<String, SerializableCookie>>{},
           );
-          return MapEntry<String, Map<String, Map<String, SerializableCookie>>>(
-            domain,
-            domainCookies,
-          );
+          cookiesDynamic.forEach((rawPath, mapDynamic) {
+            if (rawPath is! String || mapDynamic is! Map) {
+              modifiedOnLoad = true;
+              return;
+            }
+            final path = rawPath.isEmpty ? '/' : rawPath;
+            final targetCookies = targetPaths.putIfAbsent(
+              path,
+              () => <String, SerializableCookie>{},
+            );
+            mapDynamic.forEach((cookieName, cookieValue) {
+              if (cookieName is! String || cookieValue is! String) {
+                modifiedOnLoad = true;
+                return;
+              }
+              try {
+                final sc = SerializableCookie.fromJson(cookieValue);
+                if (!hasValidCookiePrefixAttributes(
+                  sc.cookie,
+                  isDomainCookie: true,
+                )) {
+                  modifiedOnLoad = true;
+                  return;
+                }
+                targetCookies[cookieName] = sc;
+              } catch (_) {
+                modifiedOnLoad = true;
+              }
+            });
+            if (targetCookies.isEmpty) {
+              targetPaths.remove(path);
+            }
+          });
+          if (targetPaths.isEmpty) {
+            domainCookies.remove(normalized);
+          }
         });
-        domainCookies
-          ..clear()
-          ..addAll(cookies);
+        if (modifiedOnLoad) {
+          await _writeDomains();
+        }
       } catch (e) {
         await storage.delete(_domainsKey);
       }
     }
     str = await storage.read(_indexKey);
-    if ((str != null && str.isNotEmpty)) {
+    if (str != null && str.isNotEmpty) {
       try {
         final list = json.decode(str);
-        _hostSet = Set<String>.from(list);
+        _hostSet = Set<String>.from(
+          (list as List).map((e) => (e as String).toLowerCase()),
+        );
       } catch (e) {
         await storage.delete(_indexKey);
       }
@@ -112,6 +142,7 @@ class PersistCookieJar extends DefaultCookieJar {
   Future<void> saveFromResponse(Uri uri, List<Cookie> cookies) async {
     await _checkInitialized();
     if (cookies.isNotEmpty) {
+      await _load(uri);
       await super.saveFromResponse(uri, cookies);
       if (cookies.every((Cookie e) => e.domain == null)) {
         await _save(uri);
@@ -124,18 +155,16 @@ class PersistCookieJar extends DefaultCookieJar {
   Map<String, Map<String, SerializableCookie>> _filter(
     Map<String, Map<String, SerializableCookie>> domain,
   ) {
-    return domain.cast<String, Map<String, dynamic>>().map(
-      (path, cookies) {
-        return MapEntry(
-          path,
-          Map.fromEntries(
-            _filterPathEntries(
-              cookies.cast<String, SerializableCookie>(),
-            ),
-          ),
-        );
-      },
-    );
+    final filtered = <String, Map<String, SerializableCookie>>{};
+    domain.forEach((path, cookies) {
+      final entries = Map.fromEntries(
+        _filterPathEntries(cookies),
+      );
+      if (entries.isNotEmpty) {
+        filtered[path] = entries;
+      }
+    });
+    return filtered;
   }
 
   Iterable<MapEntry<String, SerializableCookie>> _filterPathEntries(
@@ -146,8 +175,12 @@ class PersistCookieJar extends DefaultCookieJar {
 
       final isSession =
           cookie.cookie.expires == null && cookie.cookie.maxAge == null;
-      if (isSession && !persistSession) continue;
-      if (cookie.isExpired()) continue;
+      if (isSession && !persistSession) {
+        continue;
+      }
+      if (cookie.isExpired()) {
+        continue;
+      }
 
       yield entry;
     }
@@ -161,13 +194,13 @@ class PersistCookieJar extends DefaultCookieJar {
   Future<void> delete(Uri uri, [bool withDomainSharedCookie = false]) async {
     await _checkInitialized();
     await super.delete(uri, withDomainSharedCookie);
-    final host = uri.host;
+    final host = uri.host.toLowerCase();
     if (_hostSet.remove(host)) {
       await storage.write(_indexKey, json.encode(_hostSet.toList()));
     }
     await storage.delete(host);
     if (withDomainSharedCookie) {
-      await storage.write(_domainsKey, json.encode(domainCookies));
+      await _writeDomains();
     }
   }
 
@@ -183,26 +216,42 @@ class PersistCookieJar extends DefaultCookieJar {
   }
 
   Future<void> _save(Uri uri, [bool withDomainSharedCookie = false]) async {
-    final host = uri.host;
-    if (!_hostSet.contains(host)) {
-      _hostSet.add(host);
-      await storage.write(_indexKey, json.encode(_hostSet.toList()));
-    }
-    final cookies = hostCookies[host];
-    if (cookies != null) {
-      await storage.write(host, json.encode(_filter(cookies)));
+    final host = uri.host.toLowerCase();
+    if (host.isNotEmpty) {
+      final cookies = hostCookies[host];
+      final filtered = cookies != null ? _filter(cookies) : null;
+      if (filtered == null || filtered.isEmpty) {
+        if (_hostSet.remove(host)) {
+          await storage.write(_indexKey, json.encode(_hostSet.toList()));
+        }
+        await storage.delete(host);
+      } else {
+        if (_hostSet.add(host)) {
+          await storage.write(_indexKey, json.encode(_hostSet.toList()));
+        }
+        await storage.write(host, json.encode(filtered));
+      }
     }
     if (withDomainSharedCookie) {
-      final filterDomainCookies = domainCookies.map(
-        (key, value) => MapEntry(key, _filter(value)),
-      );
-      await storage.write(_domainsKey, json.encode(filterDomainCookies));
+      await _writeDomains();
     }
   }
 
+  Future<void> _writeDomains() async {
+    final filterDomainCookies =
+        <String, Map<String, Map<String, SerializableCookie>>>{};
+    domainCookies.forEach((key, value) {
+      final filtered = _filter(value);
+      if (filtered.isNotEmpty) {
+        filterDomainCookies[key] = filtered;
+      }
+    });
+    await storage.write(_domainsKey, json.encode(filterDomainCookies));
+  }
+
   Future<void> _load(Uri uri) async {
-    final host = uri.host;
-    if (!_hostSet.contains(host) || hostCookies[host] != null) {
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty || !_hostSet.contains(host) || hostCookies[host] != null) {
       return;
     }
     final str = await storage.read(host);
@@ -211,13 +260,23 @@ class PersistCookieJar extends DefaultCookieJar {
     }
     try {
       final cookies = json.decode(str).cast<String, Map<String, dynamic>>();
+      final parsedPaths = <String, Map<String, SerializableCookie>>{};
       cookies.forEach((String path, Map<String, dynamic> map) {
+        final parsedCookies = <String, SerializableCookie>{};
         map.forEach((String k, dynamic v) {
-          map[k] = SerializableCookie.fromJson(v);
+          final sc = SerializableCookie.fromJson(v);
+          if (hasValidCookiePrefixAttributes(
+            sc.cookie,
+            isDomainCookie: false,
+          )) {
+            parsedCookies[k] = sc;
+          }
         });
+        if (parsedCookies.isNotEmpty) {
+          parsedPaths[path] = parsedCookies;
+        }
       });
-      hostCookies[host] =
-          cookies.cast<String, Map<String, SerializableCookie>>();
+      hostCookies[host] = parsedPaths;
     } catch (e) {
       if (deleteHostCookiesWhenLoadFailed) {
         await storage.delete(host);

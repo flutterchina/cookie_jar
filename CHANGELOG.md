@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 4.0.10
+
+- Validate `Set-Cookie` `Domain` against the request host per RFC 6265 to prevent cross-domain cookie injection.
+- Reject single-label top-level domains (TLDs) and IP address suffix matching, and discard legacy TLD/IP/malformed `.domains` entries on load.
+- Normalize domain case and reject malformed `Domain` attributes (empty after dot-stripping, multiple leading dots, trailing dots, invalid delimiters).
+- Enforce HTTPS/WSS transport requirements for `Secure` cookies on both read and write, stop sending expired `Secure` cookies, and block insecure origins from shadowing existing `Secure` cookies.
+- Enforce `__Secure-` and `__Host-` cookie prefix constraints per RFC 6265bis.
+- Fix default path resolution for single-segment paths (`_curDir`) and sort matched cookies by path length across domain and host cookies.
+
 ## 4.0.9
 
 - Fix `persistSession` parameter does not work as expected.
