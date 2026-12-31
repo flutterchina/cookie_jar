@@ -967,5 +967,570 @@ void main() async {
       expect(s4.currentDirectory, '/test/cookies/ie0_ps1/');
       expect(s5.currentDirectory, 'C:/.cookies/ie0_ps1/');
     });
+
+    test('rejects unsafe storage keys to prevent path traversal', () async {
+      final storage = FileStorage('./test/cookies/key_guard');
+      await storage.init(true, false);
+
+      for (final badKey in [
+        '',
+        '.',
+        '..',
+        '../evil',
+        'a/b',
+        'a\\b',
+        'a:b',
+        'a\x00b',
+        'a\nb',
+      ]) {
+        await expectLater(
+          () => storage.write(badKey, 'x'),
+          throwsArgumentError,
+        );
+        await expectLater(
+          () => storage.read(badKey),
+          throwsArgumentError,
+        );
+        await expectLater(
+          () => storage.delete(badKey),
+          throwsArgumentError,
+        );
+      }
+    });
+  });
+
+  group('Persistence resilience and storage safety (4.1.0)', () {
+    test(
+        'skips malformed single entries without wiping valid .domains or host cookies',
+        () async {
+      final storage = FileStorage('./test/cookies/resilient_parse');
+      await storage.init(true, false);
+      await storage.write(
+        '.domains',
+        json.encode({
+          'broken.example.com': {
+            '/': {'bad': 'broken-no-crt-marker'},
+          },
+          'good.example.com': {
+            '/': {
+              'bad_entry': 'bad=1; Domain=.good.example.com;_crt=not_an_int',
+              'good_entry':
+                  'good_entry=val; Domain=.good.example.com; Path=/;_crt=4000000000',
+            },
+          },
+        }),
+      );
+      await storage.write(
+        '.index',
+        json.encode(['host.example.com']),
+      );
+      await storage.write(
+        'host.example.com',
+        json.encode({
+          '/': {
+            'bad_host': 'malformed',
+            'good_host': 'good_host=1; Path=/;_crt=4000000000',
+          },
+        }),
+      );
+
+      final cj = PersistCookieJar(storage: storage);
+      final domainRes =
+          await cj.loadForRequest(Uri.parse('https://sub.good.example.com/'));
+      expect(domainRes.map((c) => c.name), ['good_entry']);
+
+      final hostRes =
+          await cj.loadForRequest(Uri.parse('https://host.example.com/'));
+      expect(hostRes.map((c) => c.name), ['good_host']);
+    });
+
+    test('SerializableCookie.fromJson uses last ;_crt= occurrence', () {
+      final sc = SerializableCookie.fromJson(
+        'a=1; Domain=example.com;_crt=999; Path=/;_crt=1700000000',
+      );
+      expect(sc.createTimeStamp, 1700000000);
+      expect(sc.cookie.name, 'a');
+    });
+
+    test(
+        'encodes reserved/special host keys without colliding with .domains or .index',
+        () async {
+      final storage = FileStorage('./test/cookies/special_hosts');
+      final cj = PersistCookieJar(storage: storage);
+      await cj.deleteAll();
+
+      await cj.saveFromResponse(
+        Uri.parse('https://sub.example.com/'),
+        [Cookie('shared', '1')..domain = 'example.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://.domains/'),
+        [Cookie('meta', '2')],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://.index/'),
+        [Cookie('idx', '3')],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('http://[::1]/'),
+        [Cookie('v6', '4')],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('http://con/'),
+        [Cookie('win', '5')],
+      );
+
+      final reloaded = PersistCookieJar(storage: storage);
+      expect(
+        (await reloaded.loadForRequest(Uri.parse('https://a.example.com/')))
+            .map((c) => c.name),
+        ['shared'],
+      );
+      expect(
+        (await reloaded.loadForRequest(Uri.parse('https://.domains/')))
+            .map((c) => c.name),
+        ['meta'],
+      );
+      expect(
+        (await reloaded.loadForRequest(Uri.parse('https://.index/')))
+            .map((c) => c.name),
+        ['idx'],
+      );
+      expect(
+        (await reloaded.loadForRequest(Uri.parse('http://[::1]/')))
+            .map((c) => c.name),
+        ['v6'],
+      );
+      expect(
+        (await reloaded.loadForRequest(Uri.parse('http://con/')))
+            .map((c) => c.name),
+        ['win'],
+      );
+    });
+
+    test('handles concurrent PersistCookieJar operations safely', () async {
+      final storage = FileStorage('./test/cookies/concurrent_persist');
+      final cj = PersistCookieJar(storage: storage);
+      await cj.deleteAll();
+
+      await Future.wait([
+        for (var i = 0; i < 20; i++)
+          cj.saveFromResponse(
+            Uri.parse('https://host$i.example.com/'),
+            [
+              Cookie('h$i', 'v$i'),
+              if (i % 3 == 0) Cookie('d$i', 'dv$i')..domain = 'example.com',
+            ],
+          ),
+      ]);
+
+      await Future.wait([
+        for (var i = 0; i < 20; i++)
+          cj.loadForRequest(Uri.parse('https://host$i.example.com/')),
+      ]);
+
+      final reloaded = PersistCookieJar(storage: storage);
+      for (var i = 0; i < 20; i++) {
+        final loaded = await reloaded
+            .loadForRequest(Uri.parse('https://host$i.example.com/'));
+        expect(loaded.any((c) => c.name == 'h$i'), isTrue);
+      }
+    });
+
+    test(
+        'does not leak session cookies on delete(..., true) when persistSession is false',
+        () async {
+      final storage = FileStorage('./test/cookies/delete_no_session_leak');
+      final cj = PersistCookieJar(persistSession: false, storage: storage);
+      await cj.deleteAll();
+
+      await cj.saveFromResponse(
+        Uri.parse('https://a.example.com/'),
+        [Cookie('sess', 's')..domain = 'example.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://b.other.com/'),
+        [
+          Cookie('sess_other', 'so')..domain = 'other.com',
+          Cookie('keep', 'k')
+            ..domain = 'other.com'
+            ..expires = DateTime.now().add(const Duration(days: 1)),
+        ],
+      );
+
+      await cj.delete(Uri.parse('https://a.example.com/'), true);
+
+      final reloaded =
+          PersistCookieJar(persistSession: false, storage: storage);
+      final otherCookies =
+          await reloaded.loadForRequest(Uri.parse('https://b.other.com/'));
+      expect(otherCookies.map((c) => c.name), ['keep']);
+    });
+
+    test(
+        'preserves existing disk host cookies when saveFromResponse runs before loadForRequest',
+        () async {
+      final storage = FileStorage('./test/cookies/save_before_load');
+      final cj1 = PersistCookieJar(storage: storage);
+      await cj1.deleteAll();
+      await cj1.saveFromResponse(
+        Uri.parse('https://preserve.example.com/'),
+        [Cookie('first', '1')],
+      );
+
+      final cj2 = PersistCookieJar(storage: storage);
+      await cj2.saveFromResponse(
+        Uri.parse('https://preserve.example.com/'),
+        [Cookie('second', '2')],
+      );
+
+      final cj3 = PersistCookieJar(storage: storage);
+      final res =
+          await cj3.loadForRequest(Uri.parse('https://preserve.example.com/'));
+      expect(res.map((c) => c.name), unorderedEquals(['first', 'second']));
+    });
+  });
+
+  group('Quotas, LRU eviction, and custom PSL (4.1.0)', () {
+    test('rejects oversized cookies exceeding maxCookieSize', () async {
+      final cj = DefaultCookieJar(maxCookieSize: 16);
+      await cj.saveFromResponse(
+        Uri.parse('https://quota.example.com/'),
+        [
+          Cookie('ok', '1234'),
+          Cookie('toolong', '1234567890123456'),
+        ],
+      );
+      final res =
+          await cj.loadForRequest(Uri.parse('https://quota.example.com/'));
+      expect(res.map((c) => c.name), ['ok']);
+    });
+
+    test('evicts least-recently-used cookies per domain and globally',
+        () async {
+      final cj = DefaultCookieJar(
+        maxCookiesPerDomain: 2,
+        maxCookiesTotal: 3,
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://a.example.com/p1'),
+        [Cookie('c1', '1')..path = '/p1'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://a.example.com/p2'),
+        [Cookie('c2', '2')..path = '/p2'],
+      );
+
+      // Refresh c1's LRU access order by loading /p1.
+      await cj.loadForRequest(Uri.parse('https://a.example.com/p1'));
+
+      // Saving c3 exceeds per-domain limit (2), so unaccessed c2 should be evicted.
+      await cj.saveFromResponse(
+        Uri.parse('https://a.example.com/p3'),
+        [Cookie('c3', '3')..path = '/p3'],
+      );
+      final aCookies =
+          await cj.loadForRequest(Uri.parse('https://a.example.com/'));
+      expect(aCookies, isEmpty);
+      expect(
+        (await cj.loadForRequest(Uri.parse('https://a.example.com/p1')))
+            .map((c) => c.name),
+        ['c1'],
+      );
+      expect(
+        (await cj.loadForRequest(Uri.parse('https://a.example.com/p2'))),
+        isEmpty,
+      );
+      expect(
+        (await cj.loadForRequest(Uri.parse('https://a.example.com/p3')))
+            .map((c) => c.name),
+        ['c3'],
+      );
+
+      // Now add two cookies on b.example.com -> exceeds maxCookiesTotal (3),
+      // so oldest global cookie (c1) is evicted.
+      await cj.saveFromResponse(
+        Uri.parse('https://b.example.com/'),
+        [Cookie('b1', '1'), Cookie('b2', '2')],
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://a.example.com/p1')),
+        isEmpty,
+      );
+      expect(
+        (await cj.loadForRequest(Uri.parse('https://a.example.com/p3')))
+            .map((c) => c.name),
+        ['c3'],
+      );
+      expect(
+        (await cj.loadForRequest(Uri.parse('https://b.example.com/')))
+            .map((c) => c.name),
+        unorderedEquals(['b1', 'b2']),
+      );
+    });
+
+    test(
+        'supports custom publicSuffixMatcher without disabling single-label TLD protection',
+        () async {
+      final cj = DefaultCookieJar(
+        publicSuffixMatcher: (domain) =>
+            domain == 'corp.internal' || domain == 'co.uk',
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://app.corp.internal/'),
+        [Cookie('x', '1')..domain = 'corp.internal'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.com/'),
+        [Cookie('super', 'pwned')..domain = 'com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.co.uk/'),
+        [Cookie('super2', 'pwned')..domain = 'co.uk'],
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://other.corp.internal/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.com/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.co.uk/')),
+        isEmpty,
+      );
+    });
+
+    test('blocks http flood from evicting Secure or __Host- cookies', () async {
+      final cj = DefaultCookieJar(
+        maxCookiesPerDomain: 3,
+        maxCookiesTotal: 4,
+      );
+      await cj.saveFromResponse(Uri.parse('https://example.com/'), [
+        Cookie('__Host-auth', 'legit_host')
+          ..secure = true
+          ..path = '/',
+        Cookie('sid', 'legit_secure')
+          ..secure = true
+          ..path = '/',
+        Cookie('prefs', 'theme')..path = '/',
+      ]);
+
+      // Non-secure http response floods dummy cookies + tries to replace sid.
+      await cj.saveFromResponse(Uri.parse('http://example.com/'), [
+        for (var i = 0; i < 10; i++) Cookie('junk_$i', 'v$i')..path = '/',
+        Cookie('sid', 'attacker_fixed')..path = '/',
+      ]);
+
+      final httpsRes =
+          await cj.loadForRequest(Uri.parse('https://example.com/'));
+      expect(
+        httpsRes.firstWhere((c) => c.name == '__Host-auth').value,
+        'legit_host',
+      );
+      expect(
+        httpsRes.firstWhere((c) => c.name == 'sid').value,
+        'legit_secure',
+      );
+
+      // Even filling remaining non-secure slots globally on another http origin
+      // must not evict example.com's Secure cookies.
+      await cj.saveFromResponse(Uri.parse('http://noisy.org/'), [
+        for (var i = 0; i < 10; i++) Cookie('n$i', 'v$i'),
+      ]);
+      final stillProtected =
+          await cj.loadForRequest(Uri.parse('https://example.com/'));
+      expect(
+        stillProtected.where((c) => c.secure),
+        hasLength(2),
+      );
+    });
+
+    test('rejects oversized Path and Domain attributes via maxCookieSize',
+        () async {
+      final cj = DefaultCookieJar(maxCookieSize: 128);
+      await cj.saveFromResponse(
+        Uri.parse('https://sub.example.com/'),
+        [
+          Cookie('ok', '1')..path = '/',
+          Cookie('long_path', '1')..path = '/${'p' * 200}',
+          Cookie('long_dom', '1')..domain = '${'a' * 150}.example.com',
+        ],
+      );
+      final res =
+          await cj.loadForRequest(Uri.parse('https://sub.example.com/'));
+      expect(res.map((c) => c.name), ['ok']);
+    });
+
+    test(
+        'isolates h_<hex> encoded keys from real h_* hosts and supports long hosts',
+        () async {
+      final storage = FileStorage('./test/cookies/h_prefix_and_long');
+      final cj = PersistCookieJar(storage: storage);
+      await cj.deleteAll();
+
+      await cj.saveFromResponse(
+        Uri.parse('http://con/'),
+        [Cookie('con_tok', 'secret')],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://h_636f6e/'),
+        [Cookie('h_tok', 'other')],
+      );
+
+      await cj.delete(Uri.parse('https://h_636f6e/'));
+      final reloaded = PersistCookieJar(storage: storage);
+      expect(
+        (await reloaded.loadForRequest(Uri.parse('http://con/')))
+            .map((c) => c.name),
+        ['con_tok'],
+      );
+      expect(
+        await reloaded.loadForRequest(Uri.parse('https://h_636f6e/')),
+        isEmpty,
+      );
+
+      // Long DNS host (235 chars) and long underscore host (130 chars).
+      final longDns = '${'a' * 60}.${'b' * 60}.${'c' * 60}.${'d' * 47}.com';
+      final longSpecial = '${'h_'}${'x' * 120}.example.com';
+      await reloaded.saveFromResponse(
+        Uri.parse('https://$longDns/'),
+        [Cookie('long_dns', '1')],
+      );
+      await reloaded.saveFromResponse(
+        Uri.parse('https://$longSpecial/'),
+        [Cookie('long_sp', '2')],
+      );
+
+      final reloaded2 = PersistCookieJar(storage: storage);
+      expect(
+        (await reloaded2.loadForRequest(Uri.parse('https://$longDns/')))
+            .map((c) => c.name),
+        ['long_dns'],
+      );
+      expect(
+        (await reloaded2.loadForRequest(Uri.parse('https://$longSpecial/')))
+            .map((c) => c.name),
+        ['long_sp'],
+      );
+    });
+
+    test('shared FileStorage across PersistCookieJars keeps scopes isolated',
+        () async {
+      final sharedFs = FileStorage('./test/cookies/shared_fs_scopes');
+      final jarPersist = PersistCookieJar(
+        persistSession: true,
+        storage: sharedFs,
+      );
+      final jarNoSession = PersistCookieJar(
+        persistSession: false,
+        storage: sharedFs,
+      );
+      await jarPersist.deleteAll();
+      await jarNoSession.deleteAll();
+
+      await jarPersist.saveFromResponse(
+        Uri.parse('https://scope.example.com/'),
+        [Cookie('from_ps1', '1')],
+      );
+      await jarNoSession.saveFromResponse(
+        Uri.parse('https://scope.example.com/'),
+        [Cookie('from_ps0', '2')],
+      );
+      await jarPersist.saveFromResponse(
+        Uri.parse('https://scope.example.com/'),
+        [Cookie('from_ps1_b', '3')],
+      );
+
+      final verifyPs1 = PersistCookieJar(
+        persistSession: true,
+        storage: FileStorage('./test/cookies/shared_fs_scopes'),
+      );
+      final ps1Res = await verifyPs1
+          .loadForRequest(Uri.parse('https://scope.example.com/'));
+      expect(
+        ps1Res.map((c) => c.name),
+        unorderedEquals(['from_ps1', 'from_ps1_b']),
+      );
+
+      final verifyPs0 = PersistCookieJar(
+        persistSession: false,
+        storage: FileStorage('./test/cookies/shared_fs_scopes'),
+      );
+      expect(
+        await verifyPs0.loadForRequest(Uri.parse('https://scope.example.com/')),
+        isEmpty,
+      );
+    });
+
+    test('enforces PersistCookieJar maxCookiesTotal across restarts', () async {
+      final storage = FileStorage('./test/cookies/global_quota_restart');
+      final cj1 = PersistCookieJar(
+        maxCookiesTotal: 4,
+        storage: storage,
+      );
+      await cj1.deleteAll();
+      for (var i = 0; i < 4; i++) {
+        await cj1.saveFromResponse(
+          Uri.parse('https://h$i.example.com/'),
+          [Cookie('k$i', 'v$i')],
+        );
+      }
+
+      final cj2 = PersistCookieJar(
+        maxCookiesTotal: 4,
+        storage: storage,
+      );
+      for (var i = 4; i < 7; i++) {
+        await cj2.saveFromResponse(
+          Uri.parse('https://h$i.example.com/'),
+          [Cookie('k$i', 'v$i')],
+        );
+      }
+
+      final cj3 = PersistCookieJar(
+        maxCookiesTotal: 4,
+        storage: storage,
+      );
+      var count = 0;
+      for (var i = 0; i < 7; i++) {
+        count +=
+            (await cj3.loadForRequest(Uri.parse('https://h$i.example.com/')))
+                .length;
+      }
+      expect(count, 4);
+    });
+
+    test('handles FileStorage empty dir and transient read failures cleanly',
+        () async {
+      await expectLater(
+        () => FileStorage('').init(true, false),
+        throwsArgumentError,
+      );
+
+      final storage = FileStorage('./test/cookies/transient_fail');
+      final cj1 = PersistCookieJar(storage: storage);
+      await cj1.deleteAll();
+      await cj1.saveFromResponse(
+        Uri.parse('https://sub.example.com/'),
+        [Cookie('d', '1')..domain = 'example.com'],
+      );
+
+      var failNextRead = true;
+      storage.readPreHandler = (bytes) {
+        if (failNextRead) {
+          throw const FormatException('transient read error');
+        }
+        return utf8.decode(bytes);
+      };
+
+      await expectLater(cj1.forceInit, throwsFormatException);
+      failNextRead = false;
+      await cj1.forceInit();
+      final res =
+          await cj1.loadForRequest(Uri.parse('https://sub.example.com/'));
+      expect(res.map((c) => c.name), ['d']);
+    });
   });
 }
