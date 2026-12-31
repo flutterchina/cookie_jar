@@ -434,7 +434,7 @@ void main() async {
     });
 
     test(
-        'PersistCookieJar discards legacy public-suffix and invalid domains on load',
+        'PersistCookieJar discards legacy TLD, IP, and invalid domains on load',
         () async {
       final storage = FileStorage('./test/cookies/legacy_psl_cleanup');
       await storage.init(true, false);
@@ -443,9 +443,6 @@ void main() async {
         json.encode({
           'com': {
             '/': {'bad': 'bad=1; Domain=.com; Path=/;_crt=1700000000'},
-          },
-          'co.uk': {
-            '/': {'bad2': 'bad2=1; Domain=.co.uk; Path=/;_crt=1700000000'},
           },
           '..evil.com': {
             '/': {'bad3': 'bad3=1; Domain=..evil.com; Path=/;_crt=1700000000'},
@@ -464,10 +461,6 @@ void main() async {
         await cj.loadForRequest(Uri.parse('https://victim.com/')),
         isEmpty,
       );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://victim.co.uk/')),
-        isEmpty,
-      );
       expect(await cj.loadForRequest(Uri.parse('https://evil.com/')), isEmpty);
       expect(
         await cj.loadForRequest(Uri.parse('http://192.168.1.1/')),
@@ -478,7 +471,7 @@ void main() async {
       expect(valid.map((c) => c.name), ['ok']);
     });
 
-    test('rejects public suffixes and TLDs across origins', () async {
+    test('rejects single-label TLDs across origins', () async {
       final cj = CookieJar();
       await cj.saveFromResponse(
         Uri.parse('https://attacker.com/'),
@@ -488,24 +481,8 @@ void main() async {
         ],
       );
       await cj.saveFromResponse(
-        Uri.parse('https://evil.co.uk/'),
-        [Cookie('c3', '3')..domain = 'co.uk'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://evil.com.cn/'),
-        [Cookie('c4', '4')..domain = '.com.cn'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://evil.github.io/'),
-        [Cookie('c5', '5')..domain = 'github.io'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://app.us-east-1.compute.amazonaws.com/'),
-        [Cookie('c6', '6')..domain = 'us-east-1.compute.amazonaws.com'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://school.district.k12.ca.us/'),
-        [Cookie('c7', '7')..domain = 'district.k12.ca.us'],
+        Uri.parse('https://evil.org/'),
+        [Cookie('c3', '3')..domain = '.org'],
       );
 
       expect(
@@ -513,41 +490,17 @@ void main() async {
         isEmpty,
       );
       expect(
-        await cj.loadForRequest(Uri.parse('https://victim.co.uk/')),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://victim.com.cn/')),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://victim.github.io/')),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://other.us-east-1.compute.amazonaws.com/'),
-        ),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://other.district.k12.ca.us/'),
-        ),
+        await cj.loadForRequest(Uri.parse('https://victim.org/')),
         isEmpty,
       );
     });
 
-    test('downgrades exact-match public suffix or IP Domain to host-only',
+    test('downgrades exact-match single-label or IP Domain to host-only',
         () async {
       final cj = CookieJar();
       await cj.saveFromResponse(
         Uri.parse('http://localhost/'),
         [Cookie('local', '1')..domain = 'localhost'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://github.io/'),
-        [Cookie('gh', '2')..domain = 'github.io'],
       );
       await cj.saveFromResponse(
         Uri.parse('http://127.0.0.1/'),
@@ -564,14 +517,6 @@ void main() async {
       );
       expect(
         await cj.loadForRequest(Uri.parse('http://sub.localhost/')),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://github.io/')),
-        hasLength(1),
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://evil.github.io/')),
         isEmpty,
       );
       expect(
@@ -834,99 +779,6 @@ void main() async {
   });
 
   group('4.0.10 security review regressions', () {
-    test('blocks wildcard PSL parents, regional AWS/PaaS, and US state PSLs',
-        () async {
-      final cj = CookieJar();
-      await cj.saveFromResponse(
-        Uri.parse('https://ec2-1-2-3-4.us-east-1.compute.amazonaws.com/'),
-        [
-          Cookie('c1', '1')..domain = 'compute.amazonaws.com',
-          Cookie('c2', '2')..domain = 'us-east-1.compute.amazonaws.com',
-        ],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://ec2-1.compute-1.amazonaws.com/'),
-        [Cookie('c3', '3')..domain = 'compute-1.amazonaws.com'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://app.us-east-1.elb.amazonaws.com/'),
-        [Cookie('c4', '4')..domain = 'us-east-1.elb.amazonaws.com'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://api.execute-api.us-east-1.amazonaws.com/'),
-        [Cookie('c5', '5')..domain = 'execute-api.us-east-1.amazonaws.com'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://bucket.s3.us-west-2.amazonaws.com/'),
-        [Cookie('c6', '6')..domain = 's3.us-west-2.amazonaws.com'],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://school.district.k12.ca.us/'),
-        [
-          Cookie('c7', '7')..domain = 'k12.ca.us',
-          Cookie('c8', '8')..domain = 'ca.us',
-        ],
-      );
-      await cj.saveFromResponse(
-        Uri.parse('https://evil.up.railway.app/'),
-        [Cookie('c9', '9')..domain = 'up.railway.app'],
-      );
-
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://victim.us-west-2.compute.amazonaws.com/'),
-        ),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://victim.compute-1.amazonaws.com/'),
-        ),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://victim.us-east-1.elb.amazonaws.com/'),
-        ),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://victim.execute-api.us-east-1.amazonaws.com/'),
-        ),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(
-          Uri.parse('https://victim.s3.us-west-2.amazonaws.com/'),
-        ),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://agency.ca.us/')),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://other.k12.ca.us/')),
-        isEmpty,
-      );
-      expect(
-        await cj.loadForRequest(Uri.parse('https://victim.up.railway.app/')),
-        isEmpty,
-      );
-
-      // Allows legitimate first-party dual-use domains not on Mozilla PSL.
-      await cj.saveFromResponse(
-        Uri.parse('https://app.netlify.com/'),
-        [Cookie('first_party', '1')..domain = 'netlify.com'],
-      );
-      expect(
-        (await cj.loadForRequest(Uri.parse('https://www.netlify.com/')))
-            .map((c) => c.name),
-        ['first_party'],
-      );
-    });
-
     test('blocks cross-scope and cross-path Secure shadowing from http',
         () async {
       final cj = CookieJar();

@@ -186,7 +186,7 @@ class DefaultCookieJar implements CookieJar {
         if (normalized == null) {
           continue;
         }
-        if (isBuiltInPublicSuffix(normalized)) {
+        if (isTopLevelDomain(normalized)) {
           if (normalized == requestHost) {
             index = 1;
             domain = requestHost;

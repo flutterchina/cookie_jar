@@ -58,7 +58,7 @@ class PersistCookieJar extends DefaultCookieJar {
         jsonData.forEach((rawDomain, cookiesDynamic) {
           final normalized = normalizeCookieDomain(rawDomain);
           if (normalized == null ||
-              isBuiltInPublicSuffix(normalized) ||
+              isTopLevelDomain(normalized) ||
               isIpAddress(normalized) ||
               cookiesDynamic is! Map) {
             modifiedOnLoad = true;
