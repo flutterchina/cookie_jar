@@ -1,23 +1,54 @@
 /// Internal RFC 6265 / RFC 6265bis domain, IP, and public-suffix helpers.
 library cookie_jar.domain_policy;
 
+import 'package:universal_io/io.dart' show Cookie;
+
 /// Checks whether [scheme] represents a secure transport channel.
 bool isSecureScheme(String scheme) {
   final normalized = scheme.toLowerCase();
   return normalized == 'https' || normalized == 'wss';
 }
 
-/// Checks whether [host] is an IPv4 or IPv6 literal (including optional
-/// brackets or an IPv6 zone identifier).
-bool isIpAddress(String host) {
-  if (host.isEmpty) {
+bool _hasDisallowedControlOrDelimiter(String value) {
+  for (var i = 0; i < value.length; i++) {
+    final code = value.codeUnitAt(i);
+    if (code <= 0x20 || code == 0x7f) {
+      return true;
+    }
+    if (code == 0x3b /* ; */ ||
+        code == 0x2f /* / */ ||
+        code == 0x5c /* \ */ ||
+        code == 0x3f /* ? */ ||
+        code == 0x23 /* # */ ||
+        code == 0x40 /* @ */) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isAllDigits(String value) {
+  if (value.isEmpty) {
     return false;
   }
-  var candidate = host;
-  if (candidate.startsWith('[') &&
-      candidate.endsWith(']') &&
-      candidate.length > 2) {
-    candidate = candidate.substring(1, candidate.length - 1);
+  for (var i = 0; i < value.length; i++) {
+    final code = value.codeUnitAt(i);
+    if (code < 0x30 || code > 0x39) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _hasNumericLastLabel(String host) {
+  final lastDot = host.lastIndexOf('.');
+  final lastLabel = lastDot == -1 ? host : host.substring(lastDot + 1);
+  return _isAllDigits(lastLabel);
+}
+
+bool _isValidUnbracketedIp(String candidate) {
+  if (candidate.isEmpty || _hasDisallowedControlOrDelimiter(candidate)) {
+    return false;
   }
   try {
     Uri.parseIPv4Address(candidate);
@@ -32,6 +63,18 @@ bool isIpAddress(String host) {
     if (zoneIdx == 0 || zoneIdx == v6Candidate.length - 1) {
       return false;
     }
+    final zone = v6Candidate.substring(zoneIdx + 1);
+    for (var i = 0; i < zone.length; i++) {
+      final code = zone.codeUnitAt(i);
+      if (code == 0x25 /* % */ && i == 0) {
+        continue;
+      }
+      if (code == 0x3a /* : */ ||
+          code == 0x5b /* [ */ ||
+          code == 0x5d /* ] */) {
+        return false;
+      }
+    }
     v6Candidate = v6Candidate.substring(0, zoneIdx);
   }
   try {
@@ -42,11 +85,27 @@ bool isIpAddress(String host) {
   }
 }
 
+/// Checks whether [host] is an IPv4 or IPv6 literal (including optional
+/// brackets or an IPv6 zone identifier).
+bool isIpAddress(String host) {
+  if (host.isEmpty) {
+    return false;
+  }
+  var candidate = host;
+  if (candidate.startsWith('[') &&
+      candidate.endsWith(']') &&
+      candidate.length > 2) {
+    candidate = candidate.substring(1, candidate.length - 1);
+  }
+  return _isValidUnbracketedIp(candidate);
+}
+
 /// Canonicalizes a non-empty `Domain` attribute per RFC 6265 §5.2.3.
 ///
-/// Strips at most one leading `.`, lowercases ASCII characters, and rejects
-/// malformed values (empty result, empty labels like `..` or trailing `.`,
-/// whitespace/control characters, or URI structural delimiters).
+/// Strips at most one leading `.`, lowercases ASCII characters, unwraps valid
+/// bracketed IPv6 literals, and rejects malformed values (empty result, empty
+/// labels like `..` or trailing `.`, whitespace/control characters, URI
+/// structural delimiters, or non-canonical numeric-TLD/IPv4-like forms).
 String? normalizeCookieDomain(String rawDomain) {
   final stripped =
       rawDomain.startsWith('.') ? rawDomain.substring(1) : rawDomain;
@@ -54,32 +113,34 @@ String? normalizeCookieDomain(String rawDomain) {
     return null;
   }
   final lower = stripped.toLowerCase();
-  if (isIpAddress(lower)) {
+  if (_hasDisallowedControlOrDelimiter(lower)) {
+    return null;
+  }
+  if (lower.startsWith('[') && lower.endsWith(']') && lower.length > 2) {
+    final unwrapped = lower.substring(1, lower.length - 1);
+    return _isValidUnbracketedIp(unwrapped) ? unwrapped : null;
+  }
+  if (_isValidUnbracketedIp(lower)) {
     return lower;
   }
+
+  for (var i = 0; i < lower.length; i++) {
+    final code = lower.codeUnitAt(i);
+    if (code == 0x3a /* : */ || code == 0x5b /* [ */ || code == 0x5d /* ] */) {
+      return null;
+    }
+  }
+
   final labels = lower.split('.');
   for (final label in labels) {
     if (label.isEmpty) {
       return null;
     }
   }
-  for (var i = 0; i < lower.length; i++) {
-    final code = lower.codeUnitAt(i);
-    if (code <= 0x20 || code == 0x7f) {
-      return null;
-    }
-    // Reject delimiters / port / path / bracket characters in non-IP domains.
-    if (code == 0x3a /* : */ ||
-        code == 0x3b /* ; */ ||
-        code == 0x2f /* / */ ||
-        code == 0x5c /* \ */ ||
-        code == 0x3f /* ? */ ||
-        code == 0x23 /* # */ ||
-        code == 0x40 /* @ */ ||
-        code == 0x5b /* [ */ ||
-        code == 0x5d /* ] */) {
-      return null;
-    }
+  // Reject non-canonical IPv4 literals (e.g. `0177.0.0.1`, `127.1`) and
+  // invalid all-numeric top-level labels (RFC 1123/3696).
+  if (_isAllDigits(labels.last)) {
+    return null;
   }
   return lower;
 }
@@ -94,7 +155,10 @@ bool isDomainMatch(String urlDomain, String cookieDomain) {
   if (u == c) {
     return true;
   }
-  if (isIpAddress(u) || isIpAddress(c)) {
+  if (isIpAddress(u) ||
+      isIpAddress(c) ||
+      _hasNumericLastLabel(u) ||
+      _hasNumericLastLabel(c)) {
     return false;
   }
   if (u.endsWith(c)) {
@@ -102,6 +166,31 @@ bool isDomainMatch(String urlDomain, String cookieDomain) {
     return prefix.length > 1 && prefix.endsWith('.');
   }
   return false;
+}
+
+/// Checks RFC 6265bis `__Secure-` and `__Host-` structural invariants.
+///
+/// When [requireSecureTransport] is provided (e.g. during `saveFromResponse`),
+/// it is enforced alongside the `Secure` attribute.
+bool hasValidCookiePrefixAttributes(
+  Cookie cookie, {
+  required bool isDomainCookie,
+  bool? requireSecureTransport,
+}) {
+  final nameLower = cookie.name.toLowerCase();
+  final secureTransportOk = requireSecureTransport ?? true;
+  if (nameLower.startsWith('__secure-')) {
+    return cookie.secure && secureTransportOk;
+  }
+  if (nameLower.startsWith('__host-')) {
+    final rawDomain = cookie.domain;
+    return !isDomainCookie &&
+        cookie.secure &&
+        secureTransportOk &&
+        (rawDomain == null || rawDomain.isEmpty) &&
+        cookie.path == '/';
+  }
+  return true;
 }
 
 /// Checks whether [domain] is a known public suffix or top-level domain.
@@ -123,7 +212,7 @@ bool isBuiltInPublicSuffix(String domain) {
   if (d.isEmpty || !d.contains('.')) {
     return true;
   }
-  if (_publicSuffixes.contains(d)) {
+  if (_publicSuffixes.contains(d) || _wildcardPublicSuffixParents.contains(d)) {
     return true;
   }
   final parts = d.split('.');
@@ -134,9 +223,39 @@ bool isBuiltInPublicSuffix(String domain) {
       return true;
     }
   }
-  // US K-12 / library / state PSL patterns: <district>.k12.<state>.us
-  if (parts.length == 4 && parts[3] == 'us' && _usStates.contains(parts[2])) {
-    if (parts[1] == 'k12' || parts[1] == 'lib' || parts[1] == 'state') {
+  // Regional AWS patterns:
+  // - execute-api.<region>.amazonaws.com
+  // - s3.<region>.amazonaws.com / s3-website.<region>.amazonaws.com / s3-website-<region>.amazonaws.com
+  if (parts.length == 4 &&
+      parts[2] == 'amazonaws' &&
+      parts[3] == 'com' &&
+      (parts[0] == 'execute-api' ||
+          parts[0] == 's3' ||
+          parts[0] == 's3-website')) {
+    return true;
+  }
+  if (parts.length == 3 &&
+      parts[1] == 'amazonaws' &&
+      parts[2] == 'com' &&
+      parts[0].startsWith('s3-website-')) {
+    return true;
+  }
+  // US state & institutional PSL patterns:
+  // - <state>.us
+  // - (k12|lib|state|cc|tec|pvt).<state>.us
+  // - <district>.(k12|lib|state).<state>.us
+  if (parts.last == 'us') {
+    if (parts.length == 2 && _usStates.contains(parts[0])) {
+      return true;
+    }
+    if (parts.length == 3 &&
+        _usStates.contains(parts[1]) &&
+        _usStateSubSuffixes.contains(parts[0])) {
+      return true;
+    }
+    if (parts.length == 4 &&
+        _usStates.contains(parts[2]) &&
+        (parts[1] == 'k12' || parts[1] == 'lib' || parts[1] == 'state')) {
       return true;
     }
   }
@@ -146,7 +265,19 @@ bool isBuiltInPublicSuffix(String domain) {
 const Set<String> _wildcardPublicSuffixParents = <String>{
   'compute.amazonaws.com',
   'compute-1.amazonaws.com',
+  'elb.amazonaws.com',
+  'execute-api.amazonaws.com',
+  's3.amazonaws.com',
   's3-website.amazonaws.com',
+};
+
+const Set<String> _usStateSubSuffixes = <String>{
+  'cc',
+  'k12',
+  'lib',
+  'pvt',
+  'state',
+  'tec',
 };
 
 const Set<String> _usStates = <String>{
@@ -225,7 +356,8 @@ const Set<String> _publicSuffixes = <String>{
   'com.mo', 'edu.mo', 'gov.mo', 'net.mo', 'org.mo',
   // Japan (.jp)
   'ac.jp', 'ad.jp', 'co.jp', 'ed.jp', 'go.jp', 'gr.jp', 'lg.jp', 'ne.jp',
-  'or.jp',
+  'or.jp', 'aichi.jp', 'fukuoka.jp', 'hokkaido.jp', 'kanagawa.jp', 'kyoto.jp',
+  'osaka.jp', 'tokyo.jp',
   // Australia (.au)
   'asn.au', 'com.au', 'csiro.au', 'edu.au', 'gov.au', 'id.au', 'net.au',
   'org.au',
@@ -307,13 +439,17 @@ const Set<String> _publicSuffixes = <String>{
   'gb.com', 'gb.net', 'hu.com', 'jp.net', 'js.org', 'kr.com', 'no.com',
   'qc.com', 'ru.com', 'sa.com', 'se.com', 'se.net', 'uk.com', 'uk.net',
   'us.com', 'uy.com', 'za.com',
-  'appspot.com', 'azurewebsites.net', 'bitbucket.io', 'blob.core.windows.net',
-  'blogspot.com', 'cloudapp.azure.com', 'cloudfront.net', 'ddns.net',
+  'a.run.app', 'appspot.com', 'azurecontainerapps.io', 'azurestaticapps.net',
+  'azurewebsites.net', 'bitbucket.io', 'blob.core.windows.net',
+  'blogspot.ca', 'blogspot.co.uk', 'blogspot.com', 'blogspot.com.au',
+  'blogspot.com.br', 'blogspot.de', 'blogspot.fr', 'blogspot.in',
+  'blogspot.jp', 'cloudapp.azure.com', 'cloudfront.net', 'ddns.net',
   'duckdns.org', 'elb.amazonaws.com', 'execute-api.amazonaws.com',
   'firebaseapp.com', 'fly.dev', 'github.io', 'gitlab.io', 'glitch.me',
-  'herokuapp.com', 'herokudns.com', 'myshopify.com', 'netlify.app',
-  'netlify.com', 'ngrok-free.app', 'ngrok.io', 'no-ip.org', 'now.sh',
-  'onrender.com', 'pages.dev', 'r2.dev', 'railway.app', 'repl.co',
-  's3.amazonaws.com', 'squarespace.com', 'tumblr.com', 'vercel.app',
-  'web.app', 'weebly.com', 'wixsite.com', 'wordpress.com', 'workers.dev',
+  'herokuapp.com', 'herokudns.com', 'hf.space', 'myshopify.com',
+  'netlify.app', 'ngrok-free.app', 'ngrok-free.dev', 'ngrok.app', 'ngrok.io',
+  'no-ip.org', 'now.sh', 'onrender.com', 'pages.dev', 'r2.dev',
+  'railway.app', 'repl.co', 'replit.app', 'replit.dev', 's3.amazonaws.com',
+  'trycloudflare.com', 'up.railway.app', 'vercel.app', 'web.app',
+  'wixsite.com', 'workers.dev',
 };

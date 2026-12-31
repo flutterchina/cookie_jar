@@ -833,6 +833,268 @@ void main() async {
     });
   });
 
+  group('4.0.10 security review regressions', () {
+    test('blocks wildcard PSL parents, regional AWS/PaaS, and US state PSLs',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(
+        Uri.parse('https://ec2-1-2-3-4.us-east-1.compute.amazonaws.com/'),
+        [
+          Cookie('c1', '1')..domain = 'compute.amazonaws.com',
+          Cookie('c2', '2')..domain = 'us-east-1.compute.amazonaws.com',
+        ],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://ec2-1.compute-1.amazonaws.com/'),
+        [Cookie('c3', '3')..domain = 'compute-1.amazonaws.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://app.us-east-1.elb.amazonaws.com/'),
+        [Cookie('c4', '4')..domain = 'us-east-1.elb.amazonaws.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://api.execute-api.us-east-1.amazonaws.com/'),
+        [Cookie('c5', '5')..domain = 'execute-api.us-east-1.amazonaws.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://bucket.s3.us-west-2.amazonaws.com/'),
+        [Cookie('c6', '6')..domain = 's3.us-west-2.amazonaws.com'],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://school.district.k12.ca.us/'),
+        [
+          Cookie('c7', '7')..domain = 'k12.ca.us',
+          Cookie('c8', '8')..domain = 'ca.us',
+        ],
+      );
+      await cj.saveFromResponse(
+        Uri.parse('https://evil.up.railway.app/'),
+        [Cookie('c9', '9')..domain = 'up.railway.app'],
+      );
+
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://victim.us-west-2.compute.amazonaws.com/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://victim.compute-1.amazonaws.com/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://victim.us-east-1.elb.amazonaws.com/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://victim.execute-api.us-east-1.amazonaws.com/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(
+          Uri.parse('https://victim.s3.us-west-2.amazonaws.com/'),
+        ),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://agency.ca.us/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://other.k12.ca.us/')),
+        isEmpty,
+      );
+      expect(
+        await cj.loadForRequest(Uri.parse('https://victim.up.railway.app/')),
+        isEmpty,
+      );
+
+      // Allows legitimate first-party dual-use domains not on Mozilla PSL.
+      await cj.saveFromResponse(
+        Uri.parse('https://app.netlify.com/'),
+        [Cookie('first_party', '1')..domain = 'netlify.com'],
+      );
+      expect(
+        (await cj.loadForRequest(Uri.parse('https://www.netlify.com/')))
+            .map((c) => c.name),
+        ['first_party'],
+      );
+    });
+
+    test('blocks cross-scope and cross-path Secure shadowing from http',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(Uri.parse('https://app.example.com/'), [
+        Cookie('host_sec', 'good')
+          ..secure = true
+          ..path = '/',
+        Cookie('dom_sec', 'good_dom')
+          ..secure = true
+          ..domain = 'example.com'
+          ..path = '/',
+      ]);
+
+      await cj.saveFromResponse(Uri.parse('http://app.example.com/'), [
+        // Cross-scope (domain cookie shadowing host-only Secure)
+        Cookie('host_sec', 'evil_dom')
+          ..domain = 'app.example.com'
+          ..path = '/',
+        // Cross-scope (host-only cookie shadowing domain Secure)
+        Cookie('dom_sec', 'evil_host')..path = '/',
+        // Cross-path (narrower path shadowing broader path Secure)
+        Cookie('host_sec', 'evil_path')..path = '/admin',
+      ]);
+
+      final res =
+          await cj.loadForRequest(Uri.parse('https://app.example.com/admin'));
+      expect(
+        res.where((c) => c.name == 'host_sec').map((c) => c.value),
+        ['good'],
+      );
+      expect(
+        res.where((c) => c.name == 'dom_sec').map((c) => c.value),
+        ['good_dom'],
+      );
+    });
+
+    test('rejects malformed IPv6 zone strings and non-canonical IPv4 forms',
+        () async {
+      final cj = CookieJar();
+      await cj.saveFromResponse(Uri.parse('http://[::1]/'), [
+        Cookie('bad_zone', '1')..domain = '::1%eth0; Path=/\n',
+        Cookie('bracketed', '2')..domain = '[::1]',
+      ]);
+      await cj.saveFromResponse(Uri.parse('http://10.0.0.01/'), [
+        Cookie('non_canon', '3')..domain = '0.01',
+      ]);
+
+      expect(
+        await cj.loadForRequest(Uri.parse('http://0177.0.0.01/')),
+        isEmpty,
+      );
+      final v6 = await cj.loadForRequest(Uri.parse('http://[::1]/'));
+      expect(v6.map((c) => c.name), ['bracketed']);
+    });
+
+    test(
+        'PersistCookieJar preserves Secure and deletes revoked cookies across restarts',
+        () async {
+      final storage = FileStorage('./test/cookies/persist_h1_h2');
+      final cj1 = PersistCookieJar(storage: storage);
+      await cj1.deleteAll();
+
+      final uri = Uri.parse('https://auth.example.com/');
+      await cj1.saveFromResponse(uri, [
+        Cookie('host_sid', 'good_secret')
+          ..secure = true
+          ..path = '/'
+          ..expires = DateTime.now().add(const Duration(days: 1)),
+        Cookie('prefs', 'dark')
+          ..path = '/'
+          ..expires = DateTime.now().add(const Duration(days: 1)),
+      ]);
+
+      // [H1] Restart and receive insecure http response before loadForRequest.
+      final cj2 = PersistCookieJar(storage: storage);
+      await cj2.saveFromResponse(Uri.parse('http://auth.example.com/'), [
+        Cookie('host_sid', 'evil_overwritten')..path = '/',
+      ]);
+
+      final afterHttp = await cj2.loadForRequest(uri);
+      expect(
+        afterHttp.firstWhere((c) => c.name == 'host_sid').value,
+        'good_secret',
+      );
+      expect(afterHttp.firstWhere((c) => c.name == 'prefs').value, 'dark');
+
+      // [H2] Revoke all host cookies via Max-Age=0 and ensure no resurrection.
+      await cj2.saveFromResponse(uri, [
+        Cookie('host_sid', '')
+          ..secure = true
+          ..path = '/'
+          ..maxAge = 0,
+        Cookie('prefs', '')
+          ..path = '/'
+          ..maxAge = 0,
+      ]);
+
+      expect(await cj2.loadForRequest(uri), isEmpty);
+      final cj3 = PersistCookieJar(storage: storage);
+      expect(await cj3.loadForRequest(uri), isEmpty);
+    });
+
+    test(
+        'PersistCookieJar persists IDN/percent-encoded hosts and filters delete(..., true)',
+        () async {
+      final storage = FileStorage('./test/cookies/persist_m2_m3');
+      final cj1 = PersistCookieJar(persistSession: false, storage: storage);
+      await cj1.deleteAll();
+
+      final idnUri = Uri.parse('https://b%c3%bccher.example/');
+      await cj1.saveFromResponse(idnUri, [
+        Cookie('idn', '1')
+          ..expires = DateTime.now().add(const Duration(days: 1)),
+      ]);
+
+      await cj1.saveFromResponse(Uri.parse('https://a.example.com/'), [
+        Cookie('sess', 's')..domain = 'example.com',
+      ]);
+      await cj1.saveFromResponse(Uri.parse('https://b.other.com/'), [
+        Cookie('sess_other', 'so')..domain = 'other.com',
+        Cookie('keep', 'k')
+          ..domain = 'other.com'
+          ..expires = DateTime.now().add(const Duration(days: 1)),
+      ]);
+      await cj1.delete(Uri.parse('https://a.example.com/'), true);
+
+      final cj2 = PersistCookieJar(persistSession: false, storage: storage);
+      expect((await cj2.loadForRequest(idnUri)).map((c) => c.name), ['idn']);
+      expect(
+        (await cj2.loadForRequest(Uri.parse('https://b.other.com/')))
+            .map((c) => c.name),
+        ['keep'],
+      );
+    });
+
+    test(
+        'PersistCookieJar merges colliding .domains keys and strips invalid prefixes on load',
+        () async {
+      final storage = FileStorage('./test/cookies/persist_m3_legacy');
+      await storage.init(true, false);
+      await storage.write(
+        '.domains',
+        json.encode({
+          '.example.com': {
+            '/a': {'c1': 'c1=1; Domain=.example.com; Path=/a;_crt=4000000000'},
+          },
+          'Example.COM': {
+            '/b': {
+              'c2': 'c2=2; Domain=Example.COM; Path=/b;_crt=4000000000',
+              '__Host-bad':
+                  '__Host-bad=x; Domain=Example.COM; Path=/;_crt=4000000000',
+              '__Secure-bad':
+                  '__Secure-bad=x; Domain=Example.COM; Path=/;_crt=4000000000',
+            },
+          },
+        }),
+      );
+
+      final cj = PersistCookieJar(storage: storage);
+      final aRes =
+          await cj.loadForRequest(Uri.parse('http://sub.example.com/a'));
+      final bRes =
+          await cj.loadForRequest(Uri.parse('http://sub.example.com/b'));
+      expect(aRes.map((c) => c.name), ['c1']);
+      expect(bRes.map((c) => c.name), ['c2']);
+    });
+  });
+
   group('FileStorage', () {
     test('Parsed directory correctly', () async {
       final s1 = FileStorage.test('./test/cookies');

@@ -162,19 +162,16 @@ class DefaultCookieJar implements CookieJar {
       if (cookie.secure && !secureRequest) {
         continue;
       }
-      final nameLower = cookie.name.toLowerCase();
-      if (nameLower.startsWith('__secure-')) {
-        if (!cookie.secure || !secureRequest) {
-          continue;
-        }
-      } else if (nameLower.startsWith('__host-')) {
-        final rawDomain = cookie.domain;
-        if (!cookie.secure ||
-            !secureRequest ||
-            (rawDomain != null && rawDomain.isNotEmpty) ||
-            cookie.path != '/') {
-          continue;
-        }
+      if (!hasValidCookiePrefixAttributes(
+        cookie,
+        isDomainCookie: false,
+        requireSecureTransport: secureRequest,
+      )) {
+        // Still check __Host- specifically after resolving domain below? No:
+        // __Host- forbids Domain attribute upfront, and __Secure- only checks
+        // Secure + https/wss. Pass isDomainCookie=false here, and check
+        // rawDomain inside hasValidCookiePrefixAttributes.
+        continue;
       }
 
       final rawDomain = cookie.domain;
@@ -224,9 +221,11 @@ class DefaultCookieJar implements CookieJar {
               <String, Map<String, dynamic>>{};
       final map = mapDomain[path] ?? <String, dynamic>{};
       final existing = map[cookie.name];
-      if (existing is SerializableCookie &&
-          existing.cookie.secure &&
-          !secureRequest) {
+      if ((existing is SerializableCookie &&
+              existing.cookie.secure &&
+              !secureRequest) ||
+          (!secureRequest &&
+              _hasOverlappingSecureCookie(domain, path, cookie.name))) {
         continue;
       }
       final serializable = SerializableCookie(cookie);
@@ -270,6 +269,58 @@ class DefaultCookieJar implements CookieJar {
   Future<void> deleteAll() async {
     domainCookies.clear();
     hostCookies.clear();
+  }
+
+  bool _hasOverlappingSecureCookie(
+    String targetDomain,
+    String targetPath,
+    String cookieName,
+  ) {
+    for (final entry in hostCookies.entries) {
+      final host = entry.key.toLowerCase();
+      if (_isDomainMatch(host, targetDomain) ||
+          _isDomainMatch(targetDomain, host)) {
+        if (_hasMatchingSecureCookieInPaths(
+          entry.value,
+          targetPath,
+          cookieName,
+        )) {
+          return true;
+        }
+      }
+    }
+    for (final entry in domainCookies.entries) {
+      final domain = entry.key.toLowerCase();
+      if (_isDomainMatch(targetDomain, domain) ||
+          _isDomainMatch(domain, targetDomain)) {
+        if (_hasMatchingSecureCookieInPaths(
+          entry.value,
+          targetPath,
+          cookieName,
+        )) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool _hasMatchingSecureCookieInPaths(
+    Map<String, Map<String, SerializableCookie>> pathMap,
+    String targetPath,
+    String cookieName,
+  ) {
+    for (final pathEntry in pathMap.entries) {
+      final existingPath = pathEntry.key;
+      if (_isPathMatch(existingPath, targetPath) ||
+          _isPathMatch(targetPath, existingPath)) {
+        final sc = pathEntry.value[cookieName];
+        if (sc != null && sc.cookie.secure && !_isExpired(sc)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   bool _isExpired(SerializableCookie cookie) {
